@@ -22,16 +22,26 @@ function passwordVersionMatches(string $passwordHash, mixed $sessionVersion): bo
     return is_string($sessionVersion) && hash_equals(hash('sha256', $passwordHash), $sessionVersion);
 }
 
-function createUser(PDO $database, mixed $username, mixed $password, bool $canManageUsers, bool $canManageHandover, bool $canManageInventorySettings = false): void
+function createUser(PDO $database, mixed $username, mixed $password, bool $canManageUsers, bool $canManageHandover, bool $canManageInventorySettings = false, ?string $twoFactorProfile = null): int
 {
     validateUserCredentials($username, $password);
+    if ($twoFactorProfile !== null && !in_array($twoFactorProfile, ['it_team', 'read_only'], true)) {
+        throw new InvalidArgumentException('Ungültiges 2FA-Profil.');
+    }
     $values = [
         $username,
         password_hash($password, PASSWORD_DEFAULT),
         $canManageUsers ? 1 : 0,
         $canManageHandover ? 1 : 0,
     ];
-    if ($canManageInventorySettings) {
+    if ($twoFactorProfile !== null) {
+        $statement = $database->prepare(
+            'INSERT INTO app_users (username, password_hash, can_manage_users, can_manage_handover, can_manage_inventory_settings, two_factor_profile)
+             VALUES (?, ?, ?, ?, ?, ?)'
+        );
+        $values[] = $canManageInventorySettings ? 1 : 0;
+        $values[] = $twoFactorProfile;
+    } elseif ($canManageInventorySettings) {
         $statement = $database->prepare(
             'INSERT INTO app_users (username, password_hash, can_manage_users, can_manage_handover, can_manage_inventory_settings)
              VALUES (?, ?, ?, ?, ?)'
@@ -43,6 +53,7 @@ function createUser(PDO $database, mixed $username, mixed $password, bool $canMa
         );
     }
     $statement->execute($values);
+    return (int) $database->lastInsertId();
 }
 
 function canManageInventorySettings(array $user): bool

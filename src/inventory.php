@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/inventory-settings.php';
+require_once __DIR__ . '/inventory-history.php';
+require_once __DIR__ . '/inventory-rooms.php';
 
 function field(array $input, string $key, int $max, bool $required = true): string
 {
@@ -61,7 +63,7 @@ function deviceValues(array $input): array
     ];
 }
 
-function saveDevice(PDO $database, array $input, ?int $id): void
+function saveDevice(PDO $database, array $input, ?int $id): int
 {
     $values = deviceValues($input);
     if ($id === null) {
@@ -82,54 +84,142 @@ function saveDevice(PDO $database, array $input, ?int $id): void
                 WHERE id = :id';
         $values['id'] = $id;
     }
-    $database->prepare($sql)->execute($values);
+    return inventoryNumberingTransaction($database, function () use ($database, $sql, $values, $id): int {
+        $database->prepare($sql)->execute($values);
+        return $id ?? (int) $database->lastInsertId();
+    });
 }
 
-function saveDeviceWithGeneratedNumber(PDO $database, array $input): string
+function saveDeviceWithGeneratedNumber(PDO $database, array $input, bool $historyAvailable = false): string
 {
-    $area = inventorySetting($database, 'area', settingId($input['inventory_area_id'] ?? null, true));
-    $category = inventorySetting($database, 'category', settingId($input['inventory_category_id'] ?? null, true));
-    $type = inventorySetting($database, 'type', settingId($category['type_id'], true));
-    $prefix = $area['code'];
-    $batch = field($input, 'Charge', 3, false);
-    if ($batch !== '' && !preg_match('/\A[1-9][0-9]{0,2}\z/', $batch)) {
-        throw new InvalidArgumentException('Die Charge muss eine positive Zahl ohne führende Null sein.');
-    }
-    $base = $prefix . $batch;
-    $reference = strtoupper(field($input, 'Arbeitsplatz', 100, false));
-    $positions = range(1, 99);
-    if ($reference !== '') {
-        if ($type['code'] === 'PC' || !preg_match('/\A' . preg_quote($base, '/') . 'PC([0-9]{2})\z/', $reference, $matches)
-            || $matches[1] === '00') {
-            throw new InvalidArgumentException('Bitte einen vorhandenen PC desselben Bereichs oder Raums und derselben Charge mit einer Nummer von 01 bis 99 angeben.');
+    return inventoryNumberingTransaction($database, function () use ($database, $input, $historyAvailable): string {
+        $area = inventorySetting($database, 'area', settingId($input['inventory_area_id'] ?? null, true), true);
+        $category = inventorySetting($database, 'category', settingId($input['inventory_category_id'] ?? null, true), true);
+        $type = inventorySetting($database, 'type', settingId($category['type_id'], true), true);
+        $prefix = $area['code'];
+        $batch = field($input, 'Charge', 3, false);
+        if ($batch !== '' && !preg_match('/\A[1-9][0-9]{0,2}\z/', $batch)) {
+            throw new InvalidArgumentException('Die Charge muss eine positive Zahl ohne führende Null sein.');
         }
-        $check = $database->prepare('SELECT id FROM devices WHERE inventory_number = ?');
-        $check->execute([$reference]);
-        if ($check->fetchColumn() === false) {
-            throw new InvalidArgumentException('Der ausgewählte Arbeitsplatz wurde nicht gefunden.');
+        $base = $prefix . $batch;
+        $reference = strtoupper(field($input, 'Arbeitsplatz', 100, false));
+        $positions = range(1, 99);
+        if ($reference !== '') {
+            if ($type['code'] === 'PC' || !preg_match('/\A' . preg_quote($base, '/') . 'PC([0-9]{2})\z/', $reference, $matches)
+                || $matches[1] === '00') {
+                throw new InvalidArgumentException('Bitte einen vorhandenen PC desselben Bereichs oder Raums und derselben Charge mit einer Nummer von 01 bis 99 angeben.');
+            }
+            $check = $database->prepare('SELECT id FROM devices WHERE inventory_number = ? FOR UPDATE');
+            $check->execute([$reference]);
+            if ($check->fetchColumn() === false) {
+                throw new InvalidArgumentException('Der ausgewählte Arbeitsplatz wurde nicht gefunden.');
+            }
+            $positions = [(int) $matches[1]];
         }
-        $positions = [(int) $matches[1]];
-    }
 
-    foreach ($positions as $position) {
-        $number = $base . $type['code'] . sprintf('%02d', $position);
-        $check = $database->prepare('SELECT id FROM devices WHERE inventory_number = ?');
-        $check->execute([$number]);
-        if ($check->fetchColumn() !== false) {
-            continue;
-        }
-        try {
-            saveDevice($database, array_replace($input, ['Inventarnummer' => $number]), null);
-            return $number;
-        } catch (PDOException $exception) {
-            if (($exception->errorInfo[1] ?? null) !== 1062) {
-                throw $exception;
+        foreach ($positions as $position) {
+            $number = $base . $type['code'] . sprintf('%02d', $position);
+            $check = $database->prepare('SELECT id FROM devices WHERE inventory_number = ? FOR UPDATE');
+            $check->execute([$number]);
+            if ($check->fetchColumn() !== false) {
+                continue;
+            }
+            if ($historyAvailable && inventoryHistoryFind($database, $number, true) !== null) {
+                continue;
+            }
+            try {
+                saveDevice($database, array_replace($input, ['Inventarnummer' => $number]), null);
+                return $number;
+            } catch (PDOException $exception) {
+                if (($exception->errorInfo[1] ?? null) !== 1062) {
+                    throw $exception;
+                }
             }
         }
+        throw new InvalidArgumentException($reference !== ''
+            ? 'Für diesen Arbeitsplatz ist bereits ein Gerät dieses Typs vorhanden.'
+            : 'Für diesen Bereich oder Raum, die Charge und den Gerätetyp sind alle Nummern von 01 bis 99 vergeben.');
+    });
+}
+
+function createDeviceWithPlannedNumber(
+    PDO $database,
+    array $input,
+    string $locationKind,
+    string $locationCode,
+    string $batch,
+    string $typeCode,
+    int $actorId
+): array {
+    if ($actorId <= 0) {
+        throw new InvalidArgumentException('Ungültiges Benutzerkonto für die Geräteanlage.');
     }
-    throw new InvalidArgumentException($reference !== ''
-        ? 'Für diesen Arbeitsplatz ist bereits ein Gerät dieses Typs vorhanden.'
-        : 'Für diesen Bereich oder Raum, die Charge und den Gerätetyp sind alle Nummern von 01 bis 99 vergeben.');
+    inventoryNumber($locationKind, $locationCode, $batch, $typeCode, '001');
+    $savepoint = $database->inTransaction() ? 'inventory_create_' . bin2hex(random_bytes(8)) : null;
+    if ($savepoint !== null) {
+        $database->exec('SAVEPOINT ' . $savepoint);
+    }
+    try {
+        $result = auditTransaction($database, function () use (
+            $database, $input, $locationKind, $locationCode, $batch, $typeCode, $actorId
+        ): array {
+            if (!inventoryNumberingLock($database)) {
+                throw new RuntimeException('Die Sperre für Inventarnummern ist nicht eingerichtet.');
+            }
+            if (!inventoryHistoryAvailable($database)) {
+                throw new RuntimeException('Die Inventarnummernhistorie ist nicht eingerichtet.');
+            }
+            $width = $database->query('SELECT position_width FROM inventory_position_state WHERE id = 1 FOR UPDATE')->fetchColumn();
+            if ($width === false || (int) $width < 3 || (int) $width > 93) {
+                throw new RuntimeException('Der Zustand der Positionsbreite fehlt oder ist ungültig.');
+            }
+            $width = (int) $width;
+            $deviceCheck = $database->prepare('SELECT id FROM devices WHERE inventory_number = ? FOR UPDATE');
+            $expansions = 0;
+            while (true) {
+                for ($position = 1; strlen((string) $position) <= $width; $position++) {
+                    $number = inventoryNumber(
+                        $locationKind, $locationCode, $batch, $typeCode,
+                        str_pad((string) $position, $width, '0', STR_PAD_LEFT)
+                    );
+                    $deviceCheck->execute([$number]);
+                    if ($deviceCheck->fetchColumn() !== false || inventoryHistoryFind($database, $number, true) !== null) {
+                        continue;
+                    }
+                    $deviceInput = array_replace($input, ['Inventarnummer' => $number]);
+                    $id = saveDevice($database, $deviceInput, null);
+                    inventoryHistoryRegister($database, $id);
+                    return ['id' => $id, 'number' => $number, 'expansions' => $expansions,
+                        'fields' => array_keys(deviceValues($deviceInput))];
+                }
+                if ($width === 93) {
+                    throw new RuntimeException('Die maximale Positionsbreite ist erreicht.');
+                }
+                $expanded = inventoryHistoryExpandPositions($database, $actorId);
+                $width = $expanded['new_width'];
+                $expansions++;
+            }
+        }, fn (array $created) => auditAppendEvent(
+            $database, $actorId, 'device_created', ['changed_fields' => $created['fields']],
+            null, 'device', (string) $created['id']
+        ));
+        if ($savepoint !== null) {
+            $database->exec('RELEASE SAVEPOINT ' . $savepoint);
+        }
+        unset($result['fields']);
+        return $result;
+    } catch (Throwable $exception) {
+        if ($savepoint !== null && $database->inTransaction()) {
+            try {
+                $database->exec('ROLLBACK TO SAVEPOINT ' . $savepoint);
+                $database->exec('RELEASE SAVEPOINT ' . $savepoint);
+            } catch (Throwable $rollbackException) {
+                throw new RuntimeException('Die Geräteanlage konnte nicht zum Sicherungspunkt zurückgesetzt werden: '
+                    . $rollbackException->getMessage(), 0, $exception);
+            }
+        }
+        throw $exception;
+    }
 }
 
 function createHandover(PDO $database, int $deviceId, array $input): void
@@ -145,7 +235,10 @@ function createHandover(PDO $database, int $deviceId, array $input): void
     if ($due !== null && ($kind !== 'loan' || $due < $date)) {
         throw new InvalidArgumentException('Die Rückgabefrist ist ungültig.');
     }
-    $database->beginTransaction();
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
     try {
         $lock = $database->prepare('SELECT id FROM devices WHERE id = ? FOR UPDATE');
         $lock->execute([$deviceId]);
@@ -161,9 +254,11 @@ function createHandover(PDO $database, int $deviceId, array $input): void
             'INSERT INTO handovers (device_id, recipient_id, recipient_class, kind, handed_over_on, due_on)
              VALUES (?, ?, ?, ?, ?, ?)'
         )->execute([$deviceId, $recipient, $class, $kind, $date, $due]);
-        $database->commit();
+        if ($ownsTransaction) {
+            $database->commit();
+        }
     } catch (Throwable $exception) {
-        if ($database->inTransaction()) {
+        if ($ownsTransaction && $database->inTransaction()) {
             $database->rollBack();
         }
         throw $exception;
@@ -174,7 +269,10 @@ function returnHandover(PDO $database, int $deviceId, array $input): void
 {
     $returned = dateField($input, 'Rückgabedatum');
     $condition = field($input, 'Rückgabezustand', 100);
-    $database->beginTransaction();
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
     try {
         $statement = $database->prepare(
             'SELECT id, handed_over_on FROM handovers WHERE device_id = ? AND returned_on IS NULL FOR UPDATE'
@@ -190,9 +288,11 @@ function returnHandover(PDO $database, int $deviceId, array $input): void
         $database->prepare('UPDATE handovers SET returned_on = ?, return_condition = ? WHERE id = ?')
             ->execute([$returned, $condition, $handover['id']]);
         $database->prepare('UPDATE devices SET device_condition = ? WHERE id = ?')->execute([$condition, $deviceId]);
-        $database->commit();
+        if ($ownsTransaction) {
+            $database->commit();
+        }
     } catch (Throwable $exception) {
-        if ($database->inTransaction()) {
+        if ($ownsTransaction && $database->inTransaction()) {
             $database->rollBack();
         }
         throw $exception;

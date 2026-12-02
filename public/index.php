@@ -23,6 +23,9 @@ session_start();
 require_once dirname(__DIR__) . '/src/database.php';
 require_once dirname(__DIR__) . '/src/inventory.php';
 require_once dirname(__DIR__) . '/src/users.php';
+require_once dirname(__DIR__) . '/src/two-factor.php';
+require_once dirname(__DIR__) . '/src/totp-key.php';
+require_once dirname(__DIR__) . '/src/audit.php';
 
 function h(string $value): string
 {
@@ -35,8 +38,20 @@ function redirectTo(string $url): never
     exit;
 }
 
+function regenerateAuthenticationSession(): void
+{
+    if (!session_regenerate_id(true)) {
+        $_SESSION = [];
+        session_destroy();
+        http_response_code(500);
+        exit('Die Sitzung konnte nicht abgesichert werden. Bitte erneut anmelden.');
+    }
+}
+
 try {
     $db = database();
+    $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
+    $numberingLockAvailable = inventoryNumberingLockAvailable($db);
 } catch (PDOException|RuntimeException $exception) {
     error_log($exception->getMessage());
     http_response_code(500);
@@ -44,26 +59,41 @@ try {
 }
 
 $now = time();
-if (isset($_SESSION['user_id'], $_SESSION['started'], $_SESSION['activity'])
+if (isset($_SESSION['started'], $_SESSION['activity'])
     && ($now - $_SESSION['started'] >= 28800 || $now - $_SESSION['activity'] >= 1800)) {
     $_SESSION = [];
     session_regenerate_id(true);
 }
 $_SESSION['csrf'] ??= bin2hex(random_bytes(32));
 $user = null;
-if (isset($_SESSION['user_id'])) {
-    $statement = $db->prepare('SELECT id, username, password_hash, can_manage_handover, can_manage_users, can_manage_inventory_settings FROM app_users WHERE id = ? AND active = 1');
-    $statement->execute([$_SESSION['user_id']]);
-    $user = $statement->fetch() ?: null;
-    if ($user === null || !passwordVersionMatches($user['password_hash'], $_SESSION['password_version'] ?? null)) {
-        $user = null;
-        $_SESSION = [];
-        session_regenerate_id(true);
-        $_SESSION['csrf'] = bin2hex(random_bytes(32));
-    } else {
-        unset($user['password_hash']);
-        $_SESSION['activity'] = $now;
+$pending = null;
+try {
+    if (isset($_SESSION['user_id'])) {
+        $user = twoFactorAccount($db, (int) $_SESSION['user_id']);
+        if (!twoFactorSessionMatches($user, $_SESSION['password_version'] ?? null, $_SESSION['auth_version'] ?? null)
+            || ($user['totp_secret'] !== null && ($_SESSION['two_factor_complete'] ?? false) !== true)
+            || ($user['can_manage_users'] && ($_SESSION['two_factor_complete'] ?? false) !== true)) {
+            $user = null;
+            $_SESSION = [];
+            session_regenerate_id(true);
+            $_SESSION['csrf'] = bin2hex(random_bytes(32));
+        } else {
+            $_SESSION['activity'] = $now;
+        }
+    } elseif (isset($_SESSION['pending_user_id'])) {
+        $pending = twoFactorAccount($db, (int) $_SESSION['pending_user_id']);
+        if (!twoFactorSessionMatches($pending, $_SESSION['password_version'] ?? null, $_SESSION['auth_version'] ?? null)
+            || !isset($_SESSION['started']) || $now - $_SESSION['started'] >= 300) {
+            $pending = null;
+            $_SESSION = [];
+            session_regenerate_id(true);
+            $_SESSION['csrf'] = bin2hex(random_bytes(32));
+        }
     }
+} catch (PDOException $exception) {
+    error_log('2FA-Datenbankfehler: ' . $exception->getMessage());
+    http_response_code(500);
+    exit('2FA-Datenbankstrukturen fehlen oder sind ungültig. Bitte Migration und Serverprotokoll prüfen.');
 }
 
 $canManageInventorySettings = $user !== null && canManageInventorySettings($user);
@@ -79,14 +109,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit('Ungültige Aktion.');
     }
     try {
-        if ($action === 'login' && $user === null) {
+        if ($action === 'login' && $user === null && $pending === null) {
             $username = field($_POST, 'Benutzername', 100);
             $password = $_POST['password'] ?? null;
-            if (!is_string($password)) {
+            if (!preg_match('/\A[a-zA-Z0-9._-]{1,100}\z/', $username) || !is_string($password)) {
                 throw new InvalidArgumentException('Ungültige Anmeldedaten.');
             }
-            $db->exec('DELETE FROM login_attempts WHERE attempted_at < NOW() - INTERVAL 15 MINUTE');
-            $count = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ?');
+            $db->prepare('DELETE FROM login_attempts WHERE username = ? AND attempted_at < NOW() - INTERVAL 15 MINUTE')->execute([$username]);
+            $count = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ? AND attempted_at >= NOW() - INTERVAL 15 MINUTE');
             $count->execute([$username]);
             $query = $db->prepare('SELECT id, password_hash FROM app_users WHERE username = ? AND active = 1');
             $query->execute([$username]);
@@ -94,33 +124,166 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $dummy = '$2y$10$IfUPGKIx2zLYHIOi454ZE.snvcuK0N7ZQeEB9.Zlk5AIulTZbLyYm';
             $valid = password_verify($password, $account['password_hash'] ?? $dummy);
             if ((int) $count->fetchColumn() >= 5 || !$account || !$valid) {
-                $db->prepare('INSERT INTO login_attempts (username) VALUES (?)')->execute([$username]);
+                auditTransaction(
+                    $db,
+                    function () use ($db, $username): void {
+                        $db->prepare('INSERT INTO login_attempts (username) VALUES (?)')->execute([$username]);
+                    },
+                    static fn () => auditAppendEvent($db, null, 'login_failed', [
+                        'attempt_ref' => auditAttemptReference($username),
+                    ])
+                );
                 throw new InvalidArgumentException('Anmeldung fehlgeschlagen oder vorübergehend gesperrt.');
             }
-            $db->prepare('DELETE FROM login_attempts WHERE username = ?')->execute([$username]);
-            session_regenerate_id(true);
-            $_SESSION = ['user_id' => (int) $account['id'], 'started' => $now, 'activity' => $now,
+            auditTransaction(
+                $db,
+                function () use ($db, $username): void {
+                    $db->prepare('DELETE FROM login_attempts WHERE username = ?')->execute([$username]);
+                },
+                static fn () => auditAppendEvent($db, (int) $account['id'], 'password_accepted')
+            );
+            $verifiedHash = $account['password_hash'];
+            $account = twoFactorAccount($db, (int) $account['id']);
+            if ($account === null || !hash_equals($verifiedHash, $account['password_hash'])) {
+                throw new RuntimeException('Das Konto wurde geändert. Bitte erneut anmelden.');
+            }
+            regenerateAuthenticationSession();
+            $_SESSION = ['started' => $now, 'activity' => $now,
                 'password_version' => hash('sha256', $account['password_hash']),
+                'auth_version' => (int) $account['auth_version'],
                 'csrf' => bin2hex(random_bytes(32))];
+            if ($account['totp_secret'] !== null || twoFactorRequired($account)) {
+                $_SESSION['pending_user_id'] = (int) $account['id'];
+                if ($account['totp_secret'] === null) {
+                    $key = loadTotpKeyFile(dirname(__DIR__) . '/storage/totp.key');
+                    $_SESSION['enroll_secret'] = totpEncryptSecret(totpGenerateSecret(), $key, (int) $account['id']);
+                }
+            } else {
+                $_SESSION['user_id'] = (int) $account['id'];
+                $_SESSION['two_factor_complete'] = false;
+                auditAppendEvent($db, (int) $account['id'], 'login_succeeded');
+            }
             redirectTo('/');
+        }
+        if ($action === 'cancel_two_factor' && ($pending !== null || $user !== null)) {
+            if ($pending !== null) {
+                $_SESSION = [];
+                session_destroy();
+                redirectTo('/');
+            }
+            unset($_SESSION['enroll_secret']);
+            redirectTo('/?profil=1');
+        }
+        if ($action === 'two_factor_verify' && $pending !== null && $pending['totp_secret'] !== null) {
+            $code = $_POST['code'] ?? null;
+            if (!is_string($code) || strlen($code) > 40) {
+                $key = loadTotpKeyFile(dirname(__DIR__) . '/storage/totp.key');
+                twoFactorAuthenticate($db, (int) $pending['id'], $_SESSION['password_version'], $_SESSION['auth_version'], '', $key, $now);
+                throw new InvalidArgumentException('Ungültiger Code.');
+            }
+            $key = loadTotpKeyFile(dirname(__DIR__) . '/storage/totp.key');
+            if (!twoFactorAuthenticate($db, (int) $pending['id'], $_SESSION['password_version'], $_SESSION['auth_version'], trim($code), $key, $now)) {
+                throw new InvalidArgumentException('Der Code ist ungültig oder wurde bereits verwendet.');
+            }
+            regenerateAuthenticationSession();
+            $_SESSION['user_id'] = (int) $pending['id'];
+            $_SESSION['two_factor_complete'] = true;
+            $_SESSION['started'] = $now;
+            $_SESSION['activity'] = $now;
+            $_SESSION['csrf'] = bin2hex(random_bytes(32));
+            unset($_SESSION['pending_user_id']);
+            redirectTo('/');
+        }
+        if ($action === 'two_factor_enroll' && ($pending !== null || $user !== null) && isset($_SESSION['enroll_secret'])) {
+            $account = $pending ?? $user;
+            $code = $_POST['code'] ?? null;
+            if (!is_string($code)) {
+                throw new InvalidArgumentException('Ungültiger Code.');
+            }
+            $key = loadTotpKeyFile(dirname(__DIR__) . '/storage/totp.key');
+            $secret = totpDecryptSecret($_SESSION['enroll_secret'], $key, (int) $account['id']);
+            $codes = twoFactorEnroll($db, (int) $account['id'], $_SESSION['password_version'], $_SESSION['auth_version'], $secret, trim($code), $key, $now);
+            regenerateAuthenticationSession();
+            $_SESSION['user_id'] = (int) $account['id'];
+            $_SESSION['auth_version']++;
+            $_SESSION['two_factor_complete'] = true;
+            $_SESSION['started'] = $now;
+            $_SESSION['activity'] = $now;
+            $_SESSION['csrf'] = bin2hex(random_bytes(32));
+            $_SESSION['recovery_codes'] = $codes;
+            unset($_SESSION['pending_user_id'], $_SESSION['enroll_secret']);
+            redirectTo('/?2fa_codes=1');
         }
         if ($user === null) {
             http_response_code(403);
             exit('Anmeldung erforderlich.');
         }
         if ($action === 'logout') {
+            auditAppendEvent($db, (int) $user['id'], 'logout_succeeded');
             $_SESSION = [];
             session_destroy();
             redirectTo('/');
         }
+        if ($action === 'begin_two_factor' && $user['totp_secret'] === null) {
+            $key = loadTotpKeyFile(dirname(__DIR__) . '/storage/totp.key');
+            $_SESSION['enroll_secret'] = totpEncryptSecret(totpGenerateSecret(), $key, (int) $user['id']);
+            redirectTo('/?2fa=einrichten');
+        }
+        if (in_array($action, ['set_two_factor_profile', 'set_two_factor_required', 'reset_two_factor'], true)) {
+            if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+                http_response_code(403);
+                exit('Dafür ist die Zwei-Faktor-Anmeldung nötig.');
+            }
+            if ($action === 'reset_two_factor') {
+                if (($_POST['identity_checked'] ?? null) !== '1') {
+                    throw new InvalidArgumentException('Bitte die Identitätsprüfung bestätigen.');
+                }
+                twoFactorReset($db, (int) $user['id'], settingId($_POST['account_id'] ?? null, true), $_SESSION['password_version'], $_SESSION['auth_version']);
+            } else {
+                $profile = $_POST['two_factor_profile'] ?? null;
+                if (!is_string($profile) || !in_array($profile, ['it_team', 'read_only'], true)) {
+                    throw new InvalidArgumentException('Ungültiges 2FA-Profil.');
+                }
+                if ($action === 'set_two_factor_profile') {
+                    $accountId = settingId($_POST['account_id'] ?? null, true);
+                    auditTransaction($db, function () use ($db, $profile, $accountId): void {
+                        $update = $db->prepare('UPDATE app_users SET two_factor_profile = ? WHERE id = ?');
+                        $update->execute([$profile, $accountId]);
+                        if ($update->rowCount() === 0) {
+                            $exists = $db->prepare('SELECT 1 FROM app_users WHERE id = ?');
+                            $exists->execute([$accountId]);
+                            if (!$exists->fetchColumn()) {
+                                throw new InvalidArgumentException('Das Benutzerkonto wurde nicht gefunden.');
+                            }
+                        }
+                    }, static fn () => auditAppendEvent($db, (int) $user['id'], 'two_factor_profile_changed',
+                        ['profile' => $profile], $accountId, 'user', (string) $accountId));
+                } else {
+                    if (isset($_POST['required']) && $_POST['required'] !== '1') {
+                        throw new InvalidArgumentException('Ungültige Einstellung.');
+                    }
+                    $required = isset($_POST['required']);
+                    auditTransaction($db, function () use ($db, $profile, $required): void {
+                        $update = $db->prepare('UPDATE two_factor_profiles SET required = ? WHERE profile = ?');
+                        $update->execute([$required ? 1 : 0, $profile]);
+                        if ($update->rowCount() === 0) {
+                            $exists = $db->prepare('SELECT 1 FROM two_factor_profiles WHERE profile = ?');
+                            $exists->execute([$profile]);
+                            if (!$exists->fetchColumn()) {
+                                throw new RuntimeException('Das 2FA-Profil fehlt in der Datenbank.');
+                            }
+                        }
+                    }, static fn () => auditAppendEvent($db, (int) $user['id'], 'two_factor_required_changed',
+                        ['profile' => $profile, 'required' => $required]));
+                }
+            }
+            redirectTo('/?konten=1');
+        }
         if ($action === 'change_password') {
-            $newHash = changeOwnPassword(
-                $db,
-                (int) $user['id'],
-                $_POST['current_password'] ?? null,
-                $_POST['new_password'] ?? null,
-                $_POST['confirm_password'] ?? null
-            );
+            $newHash = auditTransaction($db, fn () => changeOwnPassword(
+                $db, (int) $user['id'], $_POST['current_password'] ?? null,
+                $_POST['new_password'] ?? null, $_POST['confirm_password'] ?? null
+            ), fn () => auditAppendEvent($db, (int) $user['id'], 'password_changed'));
             $_SESSION['password_version'] = hash('sha256', $newHash);
             if (!session_regenerate_id(true)) {
                 $_SESSION = [];
@@ -136,24 +299,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 http_response_code(403);
                 exit('Diese Aktion ist nicht erlaubt.');
             }
+            if (isset($_POST['can_manage_handover'])) {
+                http_response_code(403);
+                exit('Das Ausgaberecht ist in dieser Version nicht verfügbar.');
+            }
             $password = $_POST['new_password'] ?? null;
             $confirmation = $_POST['confirm_password'] ?? null;
             if (!is_string($password) || !is_string($confirmation) || !hash_equals($password, $confirmation)) {
                 throw new InvalidArgumentException('Die Passwörter stimmen nicht überein.');
             }
-            foreach (['can_manage_users', 'can_manage_handover', 'can_manage_inventory_settings'] as $permission) {
+            foreach (['can_manage_users', 'can_manage_inventory_settings'] as $permission) {
                 if (isset($_POST[$permission]) && $_POST[$permission] !== '1') {
                     throw new InvalidArgumentException('Ungültige Berechtigung.');
                 }
             }
-            createUser(
-                $db,
-                $_POST['new_username'] ?? null,
-                $password,
-                isset($_POST['can_manage_users']),
-                isset($_POST['can_manage_handover']),
-                isset($_POST['can_manage_inventory_settings'])
-            );
+            $newAccountId = auditTransaction($db, fn () => createUser(
+                $db, $_POST['new_username'] ?? null, $password,
+                isset($_POST['can_manage_users']), false,
+                isset($_POST['can_manage_inventory_settings']),
+                is_string($_POST['two_factor_profile'] ?? null) ? $_POST['two_factor_profile'] : ''
+            ), fn (int $id) => auditAppendEvent($db, (int) $user['id'], 'user_created', [
+                'profile' => is_string($_POST['two_factor_profile'] ?? null) ? $_POST['two_factor_profile'] : 'it_team',
+                'administrator' => isset($_POST['can_manage_users']),
+                'handover_permission' => false,
+                'inventory_settings_permission' => isset($_POST['can_manage_inventory_settings']),
+            ], $id, 'user', (string) $id));
             redirectTo('/?konten=1&erstellt=1');
         }
         if ($action === 'set_inventory_settings_permission') {
@@ -165,8 +335,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new InvalidArgumentException('Ungültige Berechtigung.');
             }
             $accountId = settingId($_POST['account_id'] ?? null, true);
-            setInventorySettingsPermission($db, (int) $user['id'], $accountId, isset($_POST['can_manage_inventory_settings']));
+            $allowed = isset($_POST['can_manage_inventory_settings']);
+            auditTransaction($db, fn () => setInventorySettingsPermission($db, (int) $user['id'], $accountId, $allowed),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
+                    ['permission' => 'inventory_settings', 'allowed' => $allowed], $accountId, 'user', (string) $accountId));
             redirectTo('/?konten=1');
+        }
+        if ($action === 'complete_inventory_label') {
+            if (!inventoryPositionExpansionAvailable($db)) {
+                http_response_code(503);
+                exit('Die Etiketten-Wiedervorlage ist noch nicht eingerichtet. Bitte die Migrationshinweise beachten.');
+            }
+            $expansionId = settingId($_POST['expansion_id'] ?? null, true);
+            $identityId = settingId($_POST['identity_id'] ?? null, true);
+            auditTransaction($db, fn () => inventoryPositionLabelComplete($db, $expansionId, $identityId),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'inventory_label_completed',
+                    ['expansion_id' => $expansionId, 'identity_id' => $identityId],
+                    null, 'inventory_label', $expansionId . ':' . $identityId));
+            redirectTo('/?etiketten=1');
+        }
+        if (in_array($action, ['save_inventory_room', 'set_inventory_room_active'], true)) {
+            if (!$canManageInventorySettings) {
+                http_response_code(403);
+                exit('Diese Aktion ist nicht erlaubt.');
+            }
+            if (!inventoryRoomsAvailable($db)) {
+                http_response_code(503);
+                exit('Die Raumverwaltung ist noch nicht eingerichtet. Bitte die Migrationshinweise beachten.');
+            }
+            $roomId = settingId($_POST['room_id'] ?? null, $action === 'set_inventory_room_active');
+            if ($action === 'save_inventory_room') {
+                auditTransaction($db, fn () => saveInventoryRoom($db, $_POST, $roomId),
+                    fn (int $id) => auditAppendEvent($db, (int) $user['id'],
+                        $roomId === null ? 'inventory_room_created' : 'inventory_room_updated',
+                        [], null, 'inventory_room', (string) $id));
+            } else {
+                $active = $_POST['active'] ?? null;
+                if (!is_string($active) || !in_array($active, ['0', '1'], true)) {
+                    throw new InvalidArgumentException('Ungültiger Raumstatus.');
+                }
+                auditTransaction($db, fn () => setInventoryRoomActive($db, $roomId, $active === '1'),
+                    fn () => auditAppendEvent($db, (int) $user['id'], 'inventory_room_status_changed',
+                        ['active' => $active === '1'], null, 'inventory_room', (string) $roomId));
+            }
+            redirectTo('/?raeume=1');
         }
         if (in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)) {
             if (!$canManageInventorySettings) {
@@ -174,14 +386,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit('Diese Aktion ist nicht erlaubt.');
             }
             $kind = field($_POST, 'kind', 20);
+            if (in_array($kind, additionalSettingKinds(), true) && !inventoryAdditionalSettingsAvailable($db)) {
+                http_response_code(503);
+                exit('Status-, Zustands- und Standorteinstellungen sind noch nicht eingerichtet. Bitte die Migrationshinweise beachten.');
+            }
             $setting = settingId($_POST['setting_id'] ?? null, $action === 'delete_inventory_setting');
+            $settingName = is_string($_POST['name'] ?? null) ? $_POST['name'] : '';
             if ($action === 'save_inventory_setting') {
-                saveInventorySetting($db, $kind, $_POST, $setting);
+                auditTransaction($db, fn () => saveInventorySetting($db, $kind, $_POST, $setting),
+                    fn () => auditAppendEvent($db, (int) $user['id'],
+                        $setting === null ? 'inventory_setting_created' : 'inventory_setting_updated',
+                        ['kind' => $kind], null, 'inventory_setting', $setting === null ? $settingName : (string) $setting));
             } else {
                 if (($_POST['confirm_delete'] ?? null) !== '1') {
                     throw new InvalidArgumentException('Bitte das Löschen bestätigen.');
                 }
-                deleteInventorySetting($db, $kind, $setting);
+                auditTransaction($db, fn () => deleteInventorySetting($db, $kind, $setting),
+                    fn () => auditAppendEvent($db, (int) $user['id'], 'inventory_setting_deleted',
+                        ['kind' => $kind], null, 'inventory_setting', (string) $setting));
             }
             redirectTo('/?stammdaten=' . rawurlencode($kind));
         }
@@ -191,37 +413,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             throw new InvalidArgumentException('Ungültige Geräte-ID.');
         }
         if ($action === 'save_device') {
-            $existingDevice = null;
-            if ($id !== null) {
-                $check = $db->prepare('SELECT * FROM devices WHERE id = ?');
-                $check->execute([$id]);
-                $existingDevice = $check->fetch();
-                if ($existingDevice === false) {
-                    throw new InvalidArgumentException('Das Gerät existiert nicht.');
+            $isNew = $id === null;
+            $mode = $_POST['number_mode'] ?? 'manual';
+            auditTransaction($db, function () use ($db, $id, $mode, $inventoryHistoryAvailable): array {
+                inventoryNumberingLock($db);
+                $existingDevice = null;
+                if ($id !== null) {
+                    $check = $db->prepare('SELECT * FROM devices WHERE id = ? FOR UPDATE');
+                    $check->execute([$id]);
+                    $existingDevice = $check->fetch();
+                    if ($existingDevice === false) {
+                        throw new InvalidArgumentException('Das Gerät existiert nicht.');
+                    }
                 }
-            }
-            $deviceInput = configuredDeviceInput($db, $_POST, $existingDevice);
-            if ($id !== null) {
-                saveDevice($db, $deviceInput, $id);
-            } else {
-                $mode = $_POST['number_mode'] ?? 'manual';
-                if ($mode === 'automatic') {
-                    saveDeviceWithGeneratedNumber($db, $deviceInput);
-                } elseif ($mode === 'manual') {
-                    saveDevice($db, $deviceInput, null);
+                $deviceInput = configuredDeviceInput($db, $_POST, $existingDevice);
+                if ($id !== null) {
+                    saveDevice($db, $deviceInput, $id);
+                    if ($inventoryHistoryAvailable) {
+                        inventoryHistorySynchronize($db, $id, $existingDevice['inventory_number']);
+                    }
+                    $savedId = $id;
                 } else {
-                    throw new InvalidArgumentException('Ungültige Art der Inventarnummernvergabe.');
+                    if ($mode === 'automatic') {
+                        $deviceInput['Inventarnummer'] = saveDeviceWithGeneratedNumber($db, $deviceInput, $inventoryHistoryAvailable);
+                    } elseif ($mode === 'manual') {
+                        saveDevice($db, $deviceInput, null);
+                    } else {
+                        throw new InvalidArgumentException('Ungültige Art der Inventarnummernvergabe.');
+                    }
+                    $savedId = (int) $db->lastInsertId();
+                    if ($inventoryHistoryAvailable) {
+                        inventoryHistoryRegister($db, $savedId);
+                    }
                 }
-            }
+                return ['id' => $savedId, 'fields' => array_keys(deviceValues($deviceInput))];
+            }, function (array $saved) use ($db, $user, $isNew): void {
+                auditAppendEvent($db, (int) $user['id'], $isNew ? 'device_created' : 'device_updated',
+                    ['changed_fields' => $saved['fields']], null, 'device', (string) $saved['id']);
+            });
             redirectTo('/?geraete=1');
-        }
-        if (in_array($action, ['handover', 'return'], true) && $id !== null && $user['can_manage_handover']) {
-            if ($action === 'handover') {
-                createHandover($db, $id, $_POST);
-            } else {
-                returnHandover($db, $id, $_POST);
-            }
-            redirectTo('/?id=' . $id);
         }
         http_response_code(403);
         exit('Diese Aktion ist nicht erlaubt.');
@@ -231,14 +461,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } catch (PDOException $exception) {
         error_log($exception->getMessage());
         $error = $exception->getCode() === '23000'
-            ? (in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)
+            ? ($action === 'save_inventory_room'
+                ? 'Raumname oder Raumkürzel ist bereits vergeben.'
+                : (in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)
                 ? 'Die Inventareinstellung ist bereits vorhanden oder wird noch verwendet.'
                 : ($action === 'create_user' ? 'Das Benutzerkonto konnte nicht angelegt werden; der Benutzername ist möglicherweise bereits vergeben.'
-                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer und den Ausgabestatus prüfen.'))
+                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.')))
             : 'Datenbankfehler. Bitte das Serverprotokoll prüfen.';
         http_response_code(400);
+    } catch (RuntimeException $exception) {
+        error_log('2FA- oder Kontofehler: ' . $exception->getMessage());
+        $error = 'Aktion nicht möglich. Bitte Schlüsseldatei, Kontostatus und Serverprotokoll prüfen.';
+        http_response_code(500);
     }
 }
+
+$enrollmentSecret = null;
+if (($pending !== null && $pending['totp_secret'] === null) || ($user !== null && isset($_SESSION['enroll_secret']))) {
+    try {
+        $key = loadTotpKeyFile(dirname(__DIR__) . '/storage/totp.key');
+        $accountId = (int) ($pending ?? $user)['id'];
+        $_SESSION['enroll_secret'] ??= totpEncryptSecret(totpGenerateSecret(), $key, $accountId);
+        $enrollmentSecret = totpDecryptSecret($_SESSION['enroll_secret'], $key, $accountId);
+    } catch (RuntimeException $exception) {
+        error_log('2FA-Einrichtung fehlgeschlagen: ' . $exception->getMessage());
+        http_response_code(503);
+        exit('2FA-Einrichtung nicht verfügbar. Bitte Schlüsseldatei und Serverprotokoll prüfen.');
+    }
+}
+$recoveryCodes = $user !== null && isset($_SESSION['recovery_codes']) ? $_SESSION['recovery_codes'] : [];
+unset($_SESSION['recovery_codes']);
 
 $id = null;
 if (array_key_exists('id', $_GET)) {
@@ -249,7 +501,6 @@ if (array_key_exists('id', $_GET)) {
     }
 }
 $device = null;
-$history = [];
 if ($user !== null && $id) {
     $query = $db->prepare('SELECT * FROM devices WHERE id = ?');
     $query->execute([$id]);
@@ -258,32 +509,76 @@ if ($user !== null && $id) {
         http_response_code(404);
         exit('Gerät nicht gefunden.');
     }
-    if ($user['can_manage_handover']) {
-        $query = $db->prepare('SELECT * FROM handovers WHERE device_id = ? ORDER BY id DESC');
-        $query->execute([$id]);
-        $history = $query->fetchAll();
-    }
 }
 $devices = [];
+$deletedInventoryNumbers = [];
+$inventorySearch = '';
 $accounts = [];
+$profiles = [];
+$adminCountWithTwoFactor = 0;
+$auditRows = [];
 $workplaces = [];
 $settingKind = $_GET['stammdaten'] ?? null;
 if ($settingKind !== null && (!is_string($settingKind) || !isset(settingKinds()[$settingKind]))) {
     http_response_code(400);
     exit('Ungültige Inventareinstellung.');
 }
-if ($user !== null && (isset($_GET['inventareinstellungen']) || $settingKind !== null) && !$canManageInventorySettings) {
+if ($user !== null && (isset($_GET['inventareinstellungen']) || isset($_GET['raeume']) || $settingKind !== null) && !$canManageInventorySettings) {
     http_response_code(403);
     exit('Diese Seite ist nicht erlaubt.');
 }
+$rooms = [];
+$roomToEdit = null;
+$roomSearch = '';
+$roomsAvailable = false;
+if ($user !== null && $canManageInventorySettings && isset($_GET['raeume'])) {
+    try {
+        $roomsAvailable = inventoryRoomsAvailable($db);
+        $roomSearch = field($_GET, 'raumsuche', 100, false);
+        if ($roomsAvailable) {
+            $rooms = inventoryRooms($db, $roomSearch);
+            if (isset($_GET['edit'])) {
+                $roomId = settingId($_GET['edit'], true);
+                $query = $db->prepare('SELECT * FROM inventory_rooms WHERE id = ?');
+                $query->execute([$roomId]);
+                $roomToEdit = $query->fetch();
+                if ($roomToEdit === false) {
+                    http_response_code(404);
+                    exit('Raum nicht gefunden.');
+                }
+            }
+        }
+    } catch (InvalidArgumentException $exception) {
+        http_response_code(400);
+        exit('Ungültige Raumabfrage.');
+    } catch (PDOException|RuntimeException $exception) {
+        error_log('Raumverwaltung: ' . $exception->getMessage());
+        http_response_code(503);
+        exit('Die Raumverwaltung ist nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+    }
+}
 $settingLists = [];
 $settingToEdit = null;
+$additionalSettingsAvailable = true;
+if ($user !== null && $settingKind !== null && in_array($settingKind, additionalSettingKinds(), true)) {
+    try {
+        $additionalSettingsAvailable = inventoryAdditionalSettingsAvailable($db);
+    } catch (PDOException|RuntimeException $exception) {
+        error_log('Inventareinstellungen: ' . $exception->getMessage());
+        http_response_code(503);
+        exit('Die erweiterten Inventareinstellungen sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+    }
+}
 if ($user !== null && ($device || isset($_GET['neu']) || $settingKind !== null)) {
-    foreach (array_keys(settingKinds()) as $kind) {
+    $kindsToLoad = ['area', 'type', 'group', 'category'];
+    if ($settingKind !== null && in_array($settingKind, additionalSettingKinds(), true) && $additionalSettingsAvailable) {
+        $kindsToLoad[] = $settingKind;
+    }
+    foreach ($kindsToLoad as $kind) {
         $settingLists[$kind] = inventorySettings($db, $kind);
     }
 }
-if ($user !== null && $settingKind !== null && isset($_GET['edit'])) {
+if ($user !== null && $settingKind !== null && $additionalSettingsAvailable && isset($_GET['edit'])) {
     try {
         $settingToEdit = inventorySetting($db, $settingKind, settingId($_GET['edit'], true));
     } catch (InvalidArgumentException $exception) {
@@ -292,11 +587,39 @@ if ($user !== null && $settingKind !== null && isset($_GET['edit'])) {
     }
 }
 $showInventory = isset($_GET['geraete']) && $id === null
-    && !isset($_GET['neu']) && !isset($_GET['profil']) && !isset($_GET['konten'])
-    && !isset($_GET['inventareinstellungen']) && $settingKind === null;
+    && !isset($_GET['neu']) && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten']) && $settingKind === null;
 $showDashboard = $id === null && !isset($_GET['geraete']) && !isset($_GET['neu'])
-    && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['inventareinstellungen']) && $settingKind === null;
+    && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten']) && $settingKind === null;
+$labelRows = [];
+$labelsAvailable = false;
 if ($user !== null) {
+    if (isset($_GET['etiketten'])) {
+        try {
+            $labelsAvailable = inventoryPositionExpansionAvailable($db);
+            if ($labelsAvailable) {
+                $labelRows = inventoryPositionLabels($db);
+            }
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Etiketten-Wiedervorlage: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Die Etiketten-Wiedervorlage ist nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+        }
+    }
+    if (isset($_GET['protokoll'])) {
+        if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+            http_response_code(403);
+            exit('Das Sicherheitsprotokoll ist nur Administratoren mit abgeschlossener Zwei-Faktor-Anmeldung zugänglich.');
+        }
+        try {
+            $auditRows = auditEvents($db);
+        } catch (RuntimeException|PDOException $exception) {
+            error_log('Sicherheitsprotokoll konnte nicht geprüft werden: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Das Sicherheitsprotokoll ist nicht verfügbar oder seine Integrität kann nicht bestätigt werden. Bitte Betriebsteam informieren.');
+        }
+    }
     if (isset($_GET['neu']) && $id === null) {
         $workplaces = $db->query(
             "SELECT inventory_number FROM devices
@@ -304,29 +627,68 @@ if ($user !== null) {
         )->fetchAll(PDO::FETCH_COLUMN);
     }
     if ($showInventory) {
-        $devices = $db->query(
-            "SELECT d.*, area.name AS area_name, device_group.name AS group_name, device_type.name AS type_name,
-                    EXISTS(SELECT 1 FROM handovers h WHERE h.device_id = d.id AND h.returned_on IS NULL) AS assigned
+        try {
+            $inventorySearch = field($_GET, 'suche', 150, false);
+        } catch (InvalidArgumentException $exception) {
+            http_response_code(400);
+            exit('Ungültiger Suchbegriff.');
+        }
+        $where = '';
+        $parameters = [];
+        if ($inventorySearch !== '') {
+            $pattern = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $inventorySearch) . '%';
+            $conditions = [
+                "d.inventory_number LIKE ? ESCAPE '!'",
+                "d.serial_number LIKE ? ESCAPE '!'",
+                "d.product_name LIKE ? ESCAPE '!'",
+                "d.model LIKE ? ESCAPE '!'",
+            ];
+            $parameters = array_fill(0, count($conditions), $pattern);
+            if ($inventoryHistoryAvailable) {
+                $conditions[] = "EXISTS (SELECT 1 FROM inventory_identities i
+                    INNER JOIN inventory_number_history h ON h.identity_id = i.id
+                    WHERE i.device_id = d.id AND h.inventory_number LIKE ? ESCAPE '!')";
+                $parameters[] = $pattern;
+                $deleted = $db->prepare(
+                    "SELECT h.inventory_number, i.deleted_at FROM inventory_identities i
+                     INNER JOIN inventory_number_history h ON h.identity_id = i.id
+                     WHERE i.device_id IS NULL AND i.deleted_at IS NOT NULL
+                       AND h.inventory_number LIKE ? ESCAPE '!'
+                     ORDER BY h.inventory_number"
+                );
+                $deleted->execute([$pattern]);
+                $deletedInventoryNumbers = $deleted->fetchAll();
+            }
+            $where = ' WHERE (' . implode(' OR ', $conditions) . ')';
+        }
+        $query = $db->prepare(
+            "SELECT d.*, area.name AS area_name, device_group.name AS group_name, device_type.name AS type_name
              FROM devices d
              LEFT JOIN inventory_settings area ON area.id = d.inventory_area_id
              LEFT JOIN inventory_settings device_group ON device_group.id = d.inventory_group_id
              LEFT JOIN inventory_settings category ON category.id = d.inventory_category_id
-             LEFT JOIN inventory_settings device_type ON device_type.id = category.type_id
-             ORDER BY d.inventory_number"
-        )->fetchAll();
+             LEFT JOIN inventory_settings device_type ON device_type.id = category.type_id"
+             . $where . ' ORDER BY d.inventory_number'
+        );
+        $query->execute($parameters);
+        $devices = $query->fetchAll();
     }
     if ($user['can_manage_users'] && isset($_GET['konten'])) {
         $accounts = $db->query(
-            'SELECT id, username, can_manage_users, can_manage_handover, can_manage_inventory_settings, active FROM app_users ORDER BY username'
+            'SELECT id, username, can_manage_users, can_manage_inventory_settings, active,
+                    two_factor_profile, totp_secret IS NOT NULL AS has_two_factor FROM app_users ORDER BY username'
         )->fetchAll();
+        $profiles = $db->query('SELECT profile, required FROM two_factor_profiles ORDER BY profile')->fetchAll();
+        $adminCountWithTwoFactor = (int) $db->query('SELECT COUNT(*) FROM app_users WHERE active = 1 AND can_manage_users = 1 AND totp_secret IS NOT NULL')->fetchColumn();
     }
 }
-$active = $history && $history[0]['returned_on'] === null ? $history[0] : null;
 $csrf = h($_SESSION['csrf']);
 ?>
 <!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IT-Verwaltung – Entwicklung</title><link rel="stylesheet" href="/style.css"><script src="/inventory.js" defer></script></head><body>
+<title>IT-Verwaltung – Entwicklung</title><link rel="stylesheet" href="/style.css"><script src="/inventory.js" defer></script>
+<?php if ($enrollmentSecret !== null): ?><script src="/vendor/qrcode-generator.js" defer></script><script src="/totp-qr.js" defer></script><?php endif ?>
+</head><body>
 <main><header class="page-header"><div><h1>IT-Verwaltung</h1><p>Lokale Entwicklungsfassung – nur Testdaten</p></div>
 <?php if ($user !== null): ?>
 <nav class="header-actions" aria-label="Konto und Startseite">
@@ -338,25 +700,58 @@ $csrf = h($_SESSION['csrf']);
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="logout"><button type="submit">Abmelden</button></form></div>
 </details></nav><?php endif ?></header>
 <?php if ($error !== ''): ?><p class="error" role="alert"><?= h($error) ?></p><?php endif ?>
-<?php if ($user === null): ?>
+<?php if ($user !== null && !$inventoryHistoryAvailable): ?>
+<p class="error">Die Inventarnummernhistorie ist noch nicht eingerichtet. Frühere Inventarnummern sind nicht gegen Wiedervergabe geschützt.</p>
+<?php endif ?>
+<?php if ($user !== null && !$numberingLockAvailable): ?>
+<p class="error">Die Sperre für Inventarnummern ist noch nicht eingerichtet. Die geplante Erweiterung des Positionsblocks ist nicht verfügbar.</p>
+<?php endif ?>
+<?php if ($pending !== null || $enrollmentSecret !== null): ?>
+<?php if ($enrollmentSecret !== null): ?>
+<h2>Zwei-Faktor-Anmeldung einrichten</h2>
+<p>Scanne den QR-Code mit einer Authenticator-App, etwa Microsoft Authenticator oder Aegis. Halte den Code und den Einrichtungsschlüssel geheim.</p>
+<div class="totp-qr" data-totp-qr data-totp-secret="<?= h($enrollmentSecret) ?>" data-username="<?= h(($pending ?? $user)['username']) ?>" aria-live="polite">
+Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</div>
+<p>Alternativ den Einrichtungsschlüssel manuell eingeben:</p>
+<p><strong><?= h($enrollmentSecret) ?></strong></p>
+<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="two_factor_enroll">
+<label>Code aus der App <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required></label>
+<button>2FA einrichten</button></form>
+<?php else: ?>
+<h2>Zwei-Faktor-Anmeldung</h2><p>Gib einen Authenticator-Code oder einen einmaligen Wiederherstellungscode ein.</p>
+<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="two_factor_verify">
+<label>Code <input name="code" maxlength="40" autocomplete="one-time-code" required></label><button>Anmelden</button></form>
+<?php endif ?>
+<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="cancel_two_factor"><button>Abbrechen</button></form>
+<?php elseif ($user === null): ?>
 <h2>Anmelden</h2><form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="login">
 <label>Benutzername <input name="Benutzername" required autocomplete="username"></label>
 <label>Passwort <input type="password" name="password" required autocomplete="current-password"></label>
 <button>Anmelden</button></form>
 <?php else: ?>
+<?php if ($recoveryCodes): ?>
+<section class="error" role="status"><h2>Wiederherstellungscodes</h2>
+<p>Diese Codes werden nur einmal angezeigt. Bewahre sie sicher und getrennt vom Authenticator auf. Jeder Code ist einmal verwendbar.</p>
+<ul><?php foreach ($recoveryCodes as $recoveryCode): ?><li><code><?= h($recoveryCode) ?></code></li><?php endforeach ?></ul></section>
+<?php endif ?>
+<?php if ($user['totp_secret'] === null): ?>
+<p class="error">Zwei-Faktor-Anmeldung wird dringend empfohlen. Richte sie mit einer App wie Microsoft Authenticator oder Aegis ein:
+<a href="/?profil=1">Zur Einrichtung</a>.</p><?php endif ?>
 <nav class="page-actions" aria-label="Hauptnavigation"><a class="button" href="/">Dashboard</a>
 <a class="button" href="/?geraete=1">Geräteübersicht</a>
 <a class="button" href="/?neu=1">Gerät anlegen</a>
 <?php if ($user['can_manage_users']): ?><a class="button" href="/?konten=1">Benutzerkonten</a><?php endif ?></nav>
+<?php if ($user['can_manage_users']): ?><p><a class="button" href="/?protokoll=1">Sicherheitsprotokoll</a></p><?php endif ?>
 <?php if ($canManageInventorySettings): ?><p><a class="button" href="/?inventareinstellungen=1">Inventareinstellungen</a></p><?php endif ?>
 <?php if ($showDashboard): ?>
 <h2>Dashboard</h2>
 <p>Wähle einen Bereich aus.</p>
 <div class="dashboard-grid">
 <section class="dashboard-card"><h3>Geräteverwaltung</h3>
-<p>Geräte und Standorte verwalten<?= $user['can_manage_handover'] ? ' sowie Ausgaben und Rücknahmen erfassen' : '' ?>.</p>
+<p>Geräte und Standorte verwalten.</p>
 <a class="button" href="/?geraete=1">Geräteübersicht öffnen</a>
-<a class="button" href="/?neu=1">Gerät anlegen</a></section>
+<a class="button" href="/?neu=1">Gerät anlegen</a>
+<a class="button" href="/?etiketten=1">Etiketten-Wiedervorlage</a></section>
 <?php if ($user['can_manage_users']): ?>
 <section class="dashboard-card"><h3>Benutzerkonten</h3>
 <p>Konten anlegen und Berechtigungen vergeben.</p>
@@ -367,6 +762,10 @@ $csrf = h($_SESSION['csrf']);
 <?php endif ?>
 <?php if (isset($_GET['profil'])): ?>
 <h2>Profileinstellungen</h2>
+<h3>Zwei-Faktor-Anmeldung</h3>
+<?php if ($user['totp_secret'] === null): ?>
+<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="begin_two_factor"><button>2FA einrichten</button></form>
+<?php else: ?><p>Die Zwei-Faktor-Anmeldung ist eingerichtet.</p><?php endif ?>
 <?php if (isset($_GET['passwort_geaendert'])): ?><p role="status">Das Passwort wurde geändert.</p><?php endif ?>
 <form method="post" action="/?profil=1">
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="change_password">
@@ -384,27 +783,98 @@ $csrf = h($_SESSION['csrf']);
 <label>Passwort <input type="password" name="new_password" required autocomplete="new-password"></label>
 <label>Passwort wiederholen <input type="password" name="confirm_password" required autocomplete="new-password"></label>
 <label><input type="checkbox" name="can_manage_users" value="1"> Benutzerkonten anlegen (Administration)</label>
-<label><input type="checkbox" name="can_manage_handover" value="1"> Ausgaben verwalten und Schülerinnenkennungen sehen</label>
 <label><input type="checkbox" name="can_manage_inventory_settings" value="1"> Inventareinstellungen verwalten</label>
+<label>2FA-Profil <select name="two_factor_profile"><option value="it_team">IT-Team</option><option value="read_only">Lesend</option></select></label>
 <p>Alle Konten dürfen Geräte verwalten. Passwörter müssen 12 bis 72 Bytes lang sein.</p>
 <button>Benutzerkonto anlegen</button></form>
-<table><thead><tr><th>Benutzername</th><th>Administration</th><th>Ausgaberecht</th><th>Inventareinstellungen</th><th>Status</th></tr></thead><tbody>
+<?php if ($adminCountWithTwoFactor < 2): ?><p class="error">Für die Produktivfreigabe sind mindestens zwei aktive persönliche Administratorkonten mit 2FA erforderlich.</p><?php endif ?>
+<h3>2FA-Pflicht nach Profil</h3><p>Profile vergeben keine fachlichen Rechte. Für Administratoren ist 2FA immer verpflichtend. Neue Pflichten gelten bei der nächsten Anmeldung.</p>
+<?php foreach ($profiles as $profile): ?><form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_two_factor_required">
+<input type="hidden" name="two_factor_profile" value="<?= h($profile['profile']) ?>">
+<label><input type="checkbox" name="required" value="1" <?= $profile['required'] ? 'checked' : '' ?>> <?= $profile['profile'] === 'it_team' ? 'IT-Team' : 'Lesend' ?>: 2FA verpflichtend</label>
+<button>Pflicht speichern</button></form><?php endforeach ?>
+<table><thead><tr><th>Benutzername</th><th>Administration</th><th>Inventareinstellungen</th><th>2FA-Profil und Status</th><th>Status</th></tr></thead><tbody>
 <?php foreach ($accounts as $account): ?><tr><td><?= h($account['username']) ?></td>
-<td><?= $account['can_manage_users'] ? 'Ja' : 'Nein' ?></td><td><?= $account['can_manage_handover'] ? 'Ja' : 'Nein' ?></td><td>
+<td><?= $account['can_manage_users'] ? 'Ja' : 'Nein' ?></td><td>
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_inventory_settings_permission">
 <input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
 <label><input type="checkbox" name="can_manage_inventory_settings" value="1" <?= $account['can_manage_inventory_settings'] ? 'checked' : '' ?>> Separates Recht</label>
 <?php if ($account['can_manage_users']): ?><p>Administration hat unabhängig davon Zugriff.</p><?php endif ?>
 <button>Recht speichern</button></form></td>
+<td><form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_two_factor_profile">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label>2FA-Profil <select name="two_factor_profile"><option value="it_team" <?= $account['two_factor_profile'] === 'it_team' ? 'selected' : '' ?>>IT-Team</option>
+<option value="read_only" <?= $account['two_factor_profile'] === 'read_only' ? 'selected' : '' ?>>Lesend</option></select></label><button>Profil speichern</button></form>
+<p><?= $account['has_two_factor'] ? '2FA eingerichtet' : '2FA nicht eingerichtet' ?></p>
+<?php if ($account['has_two_factor'] && $account['active'] && (int) $account['id'] !== (int) $user['id']): ?>
+<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="reset_two_factor">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>"><label><input type="checkbox" name="identity_checked" value="1" required> Identität persönlich geprüft</label>
+<button>2FA zurücksetzen</button></form><?php endif ?></td>
 <td><?= $account['active'] ? 'Aktiv' : 'Inaktiv' ?></td></tr><?php endforeach ?>
 </tbody></table>
 <?php endif ?>
+<?php if (isset($_GET['protokoll']) && $user['can_manage_users']): ?>
+<h2>Sicherheits- und Änderungsprotokoll</h2>
+<p>Die letzten 100 Einträge. Die Integritätsprüfung umfasst die gesamte gespeicherte Ereigniskette.
+Passwörter, Codes und Schlüssel werden nicht angezeigt.</p>
+<?php if (!$auditRows): ?><p>Noch keine Ereignisse protokolliert.</p><?php else: ?>
+<table><thead><tr><th>Zeit (UTC)</th><th>Ereignis</th><th>Auslösendes Konto</th><th>Betroffenes Konto</th><th>Objekt</th><th>Metadaten</th></tr></thead><tbody>
+<?php foreach ($auditRows as $event): ?><tr>
+<td><?= h($event['occurred_at']) ?></td>
+<td><?= h(str_replace('_', ' ', $event['event_type'])) ?></td>
+<td><?= $event['actor_id'] === null ? 'Unbekannt' : 'Konto ' . (int) $event['actor_id'] ?></td>
+<td><?= $event['target_id'] === null ? '–' : 'Konto ' . (int) $event['target_id'] ?></td>
+<td><?= h(($event['entity_type'] ?? '') . ($event['entity_id'] === null ? '' : ' ' . $event['entity_id'])) ?></td>
+<td><code><?= h($event['details']) ?></code></td></tr><?php endforeach ?>
+</tbody></table><?php endif ?>
+<?php endif ?>
 <?php if ($canManageInventorySettings && isset($_GET['inventareinstellungen'])): ?>
-<h2>Inventareinstellungen</h2><p>Bereiche, Typen, Gruppen und Kategorien verwalten.</p>
+<h2>Inventareinstellungen</h2><p>Bereiche, Typen, Gruppen, Kategorien, Status, Zustände und Standorte verwalten.</p>
 <nav class="page-actions" aria-label="Inventareinstellungen">
+<a class="button" href="/?raeume=1">Räume</a>
 <?php foreach (settingKinds() as $kind => $label): ?>
 <a class="button" href="/?stammdaten=<?= h($kind) ?>"><?= h($label) ?></a>
 <?php endforeach ?></nav>
+<?php endif ?>
+<?php if ($canManageInventorySettings && isset($_GET['raeume'])): ?>
+<h2>Räume verwalten</h2>
+<a class="button" href="/?inventareinstellungen=1">Zurück zu Inventareinstellungen</a>
+<?php if (!$roomsAvailable): ?>
+<p class="error">Die Raumverwaltung ist noch nicht eingerichtet. Bitte die Migrationshinweise beachten.</p>
+<?php else:
+    $roomSubmitted = $_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'save_inventory_room' && $error !== '';
+    $roomName = $roomSubmitted && is_string($_POST['name'] ?? null) ? $_POST['name'] : ($roomToEdit['name'] ?? '');
+    $roomCode = $roomSubmitted && is_string($_POST['code'] ?? null) ? $_POST['code'] : ($roomToEdit['code'] ?? '');
+?>
+<p>Raumkürzel sind dauerhaft. Deaktivierte Räume bleiben erhalten und ihre Kürzel reserviert.</p>
+<form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_inventory_room">
+<input type="hidden" name="room_id" value="<?= $roomToEdit ? (int) $roomToEdit['id'] : '' ?>">
+<label>Name <input name="name" maxlength="100" required value="<?= h($roomName) ?>"></label>
+<label>Kürzel <input name="code" maxlength="3" required value="<?= h($roomCode) ?>" <?= $roomToEdit ? 'readonly' : '' ?>></label>
+<p>Drei Buchstaben oder Ziffern, darunter mindestens eine Ziffer, zum Beispiel E01.</p>
+<button><?= $roomToEdit ? 'Änderungen speichern' : 'Raum anlegen' ?></button>
+<?php if ($roomToEdit): ?><a class="button" href="/?raeume=1">Abbrechen</a><?php endif ?>
+</form>
+<form method="get" action="/">
+<input type="hidden" name="raeume" value="1">
+<label>Raum suchen <input type="search" name="raumsuche" maxlength="100" value="<?= h($roomSearch) ?>"></label>
+<button>Suchen</button><a href="/?raeume=1">Suche zurücksetzen</a>
+</form>
+<p>Die Suche berücksichtigt auch frühere Raumnamen.</p>
+<table><thead><tr><th>Name</th><th>Kürzel</th><th>Status</th><th>Aktionen</th></tr></thead><tbody>
+<?php foreach ($rooms as $room): ?><tr>
+<td><?= h($room['name']) ?></td><td><?= h($room['code']) ?></td><td><?= $room['active'] ? 'Aktiv' : 'Deaktiviert' ?></td>
+<td><a class="button" href="/?raeume=1&amp;edit=<?= (int) $room['id'] ?>">Bearbeiten</a>
+<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>">
+<input type="hidden" name="action" value="set_inventory_room_active">
+<input type="hidden" name="room_id" value="<?= (int) $room['id'] ?>">
+<input type="hidden" name="active" value="<?= $room['active'] ? '0' : '1' ?>">
+<button><?= $room['active'] ? 'Deaktivieren' : 'Wieder aktivieren' ?></button></form></td></tr>
+<?php endforeach ?></tbody></table>
+<?php if (!$rooms): ?><p>Keine passenden Räume gefunden.</p><?php endif ?>
+<?php endif ?>
 <?php endif ?>
 <?php if ($canManageInventorySettings && $settingKind !== null):
     $label = settingKinds()[$settingKind];
@@ -415,6 +885,12 @@ $csrf = h($_SESSION['csrf']);
 ?>
 <h2><?= h($label) ?> verwalten</h2>
 <a class="button" href="/?inventareinstellungen=1">Zurück zu Inventareinstellungen</a>
+<?php if (!$additionalSettingsAvailable): ?>
+<p class="error">Status-, Zustands- und Standorteinstellungen sind noch nicht eingerichtet. Bitte die Migrationshinweise beachten.</p>
+<?php else: ?>
+<?php if (in_array($settingKind, additionalSettingKinds(), true)): ?>
+<p>Diese Einträge sind noch nicht mit Geräten verknüpft.</p>
+<?php endif ?>
 <form method="post">
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_inventory_setting">
 <input type="hidden" name="kind" value="<?= h($settingKind) ?>">
@@ -461,6 +937,7 @@ $csrf = h($_SESSION['csrf']);
 </div></dialog></form></div></td></tr>
 <?php endforeach ?></tbody></table>
 <p>Verwendete Einträge können nicht gelöscht werden. Änderungen an Kürzeln ändern bestehende Inventarnummern nicht.</p>
+<?php endif ?>
 <?php endif ?>
 <?php if ($device || isset($_GET['neu'])): ?>
 <h2><?= $device ? 'Gerät bearbeiten' : 'Gerät anlegen' ?></h2>
@@ -552,31 +1029,6 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?php endforeach ?>
 <button>Speichern</button></form>
 <?php endif ?>
-<?php if ($device && $user['can_manage_handover']): ?>
-<h2>Ausgabe und Rücknahme</h2>
-<?php if ($active): ?>
-<p>Aktuell ausgegeben an Kennung <?= h($active['recipient_id']) ?>, Klasse <?= h($active['recipient_class']) ?>
- (<?= $active['kind'] === 'loan' ? 'Ausleihe' : 'Dauerhafte Überlassung' ?>).</p>
-<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="return">
-<input type="hidden" name="id" value="<?= (int) $device['id'] ?>">
-<label>Rückgabedatum <input type="date" name="Rückgabedatum" required></label>
-<label>Rückgabezustand <input name="Rückgabezustand" required maxlength="100"></label><button>Rücknahme speichern</button></form>
-<?php else: ?>
-<form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="handover">
-<input type="hidden" name="id" value="<?= (int) $device['id'] ?>">
-<label>Schülerinnenkennung <input name="Schülerinnenkennung" required maxlength="100"></label>
-<label>Klasse <input name="Klasse" required maxlength="50"></label>
-<label>Art <select name="Art"><option value="loan">Ausleihe</option><option value="permanent">Dauerhafte Überlassung</option></select></label>
-<label>Ausgabedatum <input type="date" name="Ausgabedatum" required></label>
-<label>Rückgabefrist (nur Ausleihe) <input type="date" name="Rückgabefrist"></label><button>Ausgabe speichern</button></form>
-<?php endif ?>
-<h3>Ausgabeverlauf</h3>
-<?php if (!$history): ?><p>Keine Ausgaben erfasst.</p><?php else: ?>
-<table><thead><tr><th>Ausgabe</th><th>Kennung</th><th>Klasse</th><th>Art</th><th>Frist</th><th>Rückgabe</th><th>Zustand</th></tr></thead><tbody>
-<?php foreach ($history as $item): ?><tr><td><?= h($item['handed_over_on']) ?></td><td><?= h($item['recipient_id']) ?></td>
-<td><?= h($item['recipient_class']) ?></td><td><?= $item['kind'] === 'loan' ? 'Ausleihe' : 'Dauerhaft' ?></td>
-<td><?= h($item['due_on'] ?? '–') ?></td><td><?= h($item['returned_on'] ?? '–') ?></td><td><?= h($item['return_condition'] ?? '–') ?></td></tr><?php endforeach ?>
-</tbody></table><?php endif ?><?php endif ?>
 <?php if ($showInventory): ?>
 <?php $overviewFields = [
     'Bereich' => 'area_name', 'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
@@ -586,12 +1038,54 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
     'Prozessor' => 'processor', 'Speicher' => 'storage_capacity', 'RAM' => 'ram', 'OS' => 'operating_system',
     'Bemerkung' => 'notes', 'Zustand' => 'device_condition',
 ]; ?>
-<h2>Geräteübersicht</h2><table><thead><tr><th>Inventarnummer</th>
-<?php foreach ($overviewFields as $label => $key): ?><th><?= h($label) ?></th><?php endforeach ?><th>Status</th></tr></thead><tbody>
+<h2>Geräteübersicht</h2>
+<form method="get" action="/">
+<input type="hidden" name="geraete" value="1">
+<label>Suche nach Inventarnummer, Seriennummer, Produktname oder Modell
+<input type="search" name="suche" maxlength="150" value="<?= h($inventorySearch) ?>"></label>
+<button>Suchen</button><a href="/?geraete=1">Suche zurücksetzen</a>
+</form>
+<?php if ($inventoryHistoryAvailable): ?><p>Auch frühere Inventarnummern werden berücksichtigt.</p><?php endif ?>
+<table><thead><tr><th>Inventarnummer</th>
+<?php foreach ($overviewFields as $label => $key): ?><th><?= h($label) ?></th><?php endforeach ?></tr></thead><tbody>
 <?php foreach ($devices as $row): ?><tr><td><a class="button" href="/?id=<?= (int) $row['id'] ?>"><?= h($row['inventory_number']) ?></a></td>
 <?php foreach ($overviewFields as $key): $value = (string) ($row[$key] ?? ''); ?>
 <td><?= h($value === '' ? '–' : ($key === 'purchase_price' ? str_replace('.', ',', $value) : $value)) ?></td>
-<?php endforeach ?><td><?= $row['assigned'] ? 'Ausgegeben' : 'Am Standort / verfügbar' ?></td></tr><?php endforeach ?>
-</tbody></table><?php if (!$devices): ?><p>Noch keine Geräte erfasst.</p><?php endif ?>
+<?php endforeach ?></tr><?php endforeach ?>
+</tbody></table><?php if (!$devices): ?><p><?= $inventorySearch === '' ? 'Noch keine Geräte erfasst.' : 'Keine passenden Geräte gefunden.' ?></p><?php endif ?>
+<?php if ($deletedInventoryNumbers): ?>
+<h3>Historie gelöschter Geräte</h3>
+<table><thead><tr><th>Inventarnummer</th><th>Gelöscht am</th></tr></thead><tbody>
+<?php foreach ($deletedInventoryNumbers as $deleted): ?>
+<tr><td><?= h($deleted['inventory_number']) ?></td><td><?= h($deleted['deleted_at']) ?></td></tr>
+<?php endforeach ?></tbody></table><?php endif ?>
+<?php endif ?>
+<?php if (isset($_GET['etiketten'])): ?>
+<h2>Etiketten-Wiedervorlage</h2>
+<p>Jeder Eintrag betrifft einen Erweiterungsschritt. Vergleiche bei älteren Einträgen die aktuelle Inventarnummer;
+Einträge werden einzeln erledigt. Zeiten sind in UTC angegeben.</p>
+<?php if (!$labelsAvailable): ?>
+<p class="error">Die Etiketten-Wiedervorlage ist noch nicht eingerichtet. Bitte die Migrationshinweise beachten.</p>
+<?php elseif (!$labelRows): ?>
+<p>Keine Etiketteneinträge vorhanden.</p>
+<?php else: ?>
+<table><thead><tr><th>Erweiterung (UTC)</th><th>Bisherige Nummer</th><th>Nummer nach Erweiterung</th>
+<th>Aktuelle Nummer</th><th>Status</th></tr></thead><tbody>
+<?php foreach ($labelRows as $labelRow): ?><tr>
+<td><?= h($labelRow['expanded_at']) ?></td><td><?= h($labelRow['previous_number']) ?></td>
+<td><?= h($labelRow['new_number']) ?></td>
+<td><?php if ($labelRow['device_id'] === null): ?>Gerät gelöscht<?php else: ?>
+<a href="/?id=<?= (int) $labelRow['device_id'] ?>"><?= h($labelRow['current_number']) ?></a>
+<?php if ($labelRow['current_number'] !== $labelRow['new_number']): ?><p>Die Nummer wurde inzwischen geändert.</p><?php endif ?>
+<?php endif ?></td><td>
+<?php if ($labelRow['relabeled_at'] !== null): ?>Erledigt am <?= h($labelRow['relabeled_at']) ?>
+<?php elseif ($labelRow['device_id'] === null): ?>Offen – Gerät gelöscht, keine Etikettierung möglich
+<?php else: ?><form method="post" action="/?etiketten=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="complete_inventory_label">
+<input type="hidden" name="expansion_id" value="<?= (int) $labelRow['expansion_id'] ?>">
+<input type="hidden" name="identity_id" value="<?= (int) $labelRow['identity_id'] ?>">
+<button aria-label="<?= h('Etikett für ' . $labelRow['new_number'] . ' als erledigt markieren') ?>">Als erledigt markieren</button></form><?php endif ?></td></tr>
+<?php endforeach ?></tbody></table>
+<?php endif ?>
 <?php endif ?>
 <?php endif ?></main></body></html>

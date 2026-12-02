@@ -5,7 +5,60 @@ CREATE TABLE app_users (
     can_manage_handover BOOLEAN NOT NULL DEFAULT FALSE,
     can_manage_users BOOLEAN NOT NULL DEFAULT FALSE,
     can_manage_inventory_settings BOOLEAN NOT NULL DEFAULT FALSE,
+    two_factor_profile ENUM('it_team', 'read_only') NOT NULL DEFAULT 'it_team',
+    totp_secret TEXT NULL,
+    totp_last_counter BIGINT NULL,
+    totp_enrollment_required BOOLEAN NOT NULL DEFAULT FALSE,
+    auth_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
     active BOOLEAN NOT NULL DEFAULT TRUE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE two_factor_profiles (
+    profile ENUM('it_team', 'read_only') NOT NULL PRIMARY KEY,
+    required BOOLEAN NOT NULL DEFAULT FALSE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO two_factor_profiles (profile, required) VALUES ('it_team', FALSE), ('read_only', FALSE);
+
+CREATE TABLE two_factor_recovery_codes (
+    user_id BIGINT UNSIGNED NOT NULL,
+    code_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (user_id, code_hash),
+    CONSTRAINT fk_recovery_codes_user FOREIGN KEY (user_id) REFERENCES app_users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE two_factor_reset_log (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    actor_id BIGINT UNSIGNED NOT NULL,
+    target_id BIGINT UNSIGNED NOT NULL,
+    reset_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_2fa_reset_actor FOREIGN KEY (actor_id) REFERENCES app_users(id),
+    CONSTRAINT fk_2fa_reset_target FOREIGN KEY (target_id) REFERENCES app_users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE audit_log_state (
+    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+    last_sequence BIGINT UNSIGNED NOT NULL,
+    last_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    CONSTRAINT ck_audit_log_state_id CHECK (id = 1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO audit_log_state (id, last_sequence, last_hash)
+VALUES (1, 0, '0000000000000000000000000000000000000000000000000000000000000000');
+
+CREATE TABLE audit_events (
+    sequence BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    occurred_at DATETIME(6) NOT NULL,
+    actor_id BIGINT UNSIGNED NULL,
+    target_id BIGINT UNSIGNED NULL,
+    event_type VARCHAR(50) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    entity_type VARCHAR(30) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    entity_id VARCHAR(100) NULL,
+    details LONGTEXT NOT NULL,
+    previous_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    event_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    INDEX ix_audit_events_occurred_at (occurred_at),
+    CONSTRAINT ck_audit_events_details_json CHECK (JSON_VALID(details))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE login_attempts (
@@ -17,7 +70,7 @@ CREATE TABLE login_attempts (
 
 CREATE TABLE inventory_settings (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    kind ENUM('area', 'type', 'group', 'category') NOT NULL,
+    kind ENUM('area', 'type', 'group', 'category', 'status', 'condition', 'location') NOT NULL,
     name VARCHAR(100) NOT NULL,
     code VARCHAR(12) NULL,
     type_id BIGINT UNSIGNED NULL,
@@ -41,6 +94,22 @@ FROM (
     UNION ALL SELECT 'Fernseher', 'TV' UNION ALL SELECT 'Monitor', 'MO'
     UNION ALL SELECT 'Tastatur', 'KB' UNION ALL SELECT 'Maus', 'MA'
 ) categories JOIN inventory_settings types ON types.kind = 'type' AND types.code = categories.type_code;
+
+CREATE TABLE inventory_rooms (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    code CHAR(3) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    UNIQUE KEY uq_inventory_rooms_code (code),
+    UNIQUE KEY uq_inventory_rooms_name (name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE inventory_room_aliases (
+    room_id BIGINT UNSIGNED NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    PRIMARY KEY (room_id, name),
+    CONSTRAINT fk_inventory_room_alias_room FOREIGN KEY (room_id) REFERENCES inventory_rooms(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE devices (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -69,6 +138,69 @@ CREATE TABLE devices (
     CONSTRAINT fk_devices_area FOREIGN KEY (inventory_area_id) REFERENCES inventory_settings(id),
     CONSTRAINT fk_devices_group FOREIGN KEY (inventory_group_id) REFERENCES inventory_settings(id),
     CONSTRAINT fk_devices_category FOREIGN KEY (inventory_category_id) REFERENCES inventory_settings(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE inventory_identities (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    device_id BIGINT UNSIGNED NULL,
+    deleted_at DATETIME(6) NULL,
+    UNIQUE KEY uq_inventory_identity_device (device_id),
+    CONSTRAINT fk_inventory_identity_device FOREIGN KEY (device_id) REFERENCES devices(id),
+    CONSTRAINT ck_inventory_identity_state CHECK (
+        (device_id IS NOT NULL AND deleted_at IS NULL)
+        OR (device_id IS NULL AND deleted_at IS NOT NULL)
+    )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE inventory_number_history (
+    inventory_number VARCHAR(100) NOT NULL PRIMARY KEY,
+    identity_id BIGINT UNSIGNED NOT NULL,
+    assigned_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    retired_at DATETIME(6) NULL,
+    active_identity_id BIGINT UNSIGNED GENERATED ALWAYS AS
+        (CASE WHEN retired_at IS NULL THEN identity_id ELSE NULL END) STORED,
+    UNIQUE KEY uq_inventory_history_active (active_identity_id),
+    INDEX ix_inventory_history_identity (identity_id),
+    CONSTRAINT fk_inventory_history_identity FOREIGN KEY (identity_id) REFERENCES inventory_identities(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE inventory_numbering_lock (
+    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+    CONSTRAINT ck_inventory_numbering_lock_id CHECK (id = 1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO inventory_numbering_lock (id) VALUES (1);
+
+CREATE TABLE inventory_position_state (
+    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+    position_width TINYINT UNSIGNED NOT NULL,
+    CONSTRAINT ck_inventory_position_state CHECK (id = 1 AND position_width BETWEEN 3 AND 93)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO inventory_position_state (id, position_width) VALUES (1, 3);
+
+CREATE TABLE inventory_position_expansions (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    previous_width TINYINT UNSIGNED NOT NULL,
+    new_width TINYINT UNSIGNED NOT NULL,
+    expanded_at DATETIME(6) NOT NULL,
+    actor_id BIGINT UNSIGNED NOT NULL,
+    CONSTRAINT ck_inventory_position_expansion_width CHECK (
+        previous_width BETWEEN 3 AND 92 AND new_width = previous_width + 1
+    )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE inventory_position_expansion_items (
+    expansion_id BIGINT UNSIGNED NOT NULL,
+    identity_id BIGINT UNSIGNED NOT NULL,
+    previous_number VARCHAR(100) NOT NULL,
+    new_number VARCHAR(100) NOT NULL,
+    relabeled_at DATETIME(6) NULL,
+    PRIMARY KEY (expansion_id, identity_id),
+    CONSTRAINT fk_position_item_expansion FOREIGN KEY (expansion_id) REFERENCES inventory_position_expansions(id),
+    CONSTRAINT fk_position_item_identity FOREIGN KEY (identity_id) REFERENCES inventory_identities(id),
+    CONSTRAINT fk_position_item_previous FOREIGN KEY (previous_number) REFERENCES inventory_number_history(inventory_number),
+    CONSTRAINT fk_position_item_new FOREIGN KEY (new_number) REFERENCES inventory_number_history(inventory_number)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE handovers (

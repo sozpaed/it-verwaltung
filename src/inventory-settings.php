@@ -4,7 +4,32 @@ declare(strict_types=1);
 
 function settingKinds(): array
 {
-    return ['area' => 'Bereich', 'type' => 'Typ', 'group' => 'Gruppe', 'category' => 'Kategorie'];
+    return ['area' => 'Bereich', 'type' => 'Typ', 'group' => 'Gruppe', 'category' => 'Kategorie',
+        'status' => 'Status', 'condition' => 'Zustand', 'location' => 'Standort'];
+}
+
+function additionalSettingKinds(): array
+{
+    return ['status', 'condition', 'location'];
+}
+
+const INVENTORY_SETTINGS_LEGACY_TYPE = "enum('area','type','group','category')";
+const INVENTORY_SETTINGS_EXTENDED_TYPE = "enum('area','type','group','category','status','condition','location')";
+
+function inventoryAdditionalSettingsAvailable(PDO $db): bool
+{
+    $column = $db->query(
+        "SELECT column_type AS column_type, is_nullable AS is_nullable,
+                column_default AS column_default, extra AS extra, column_comment AS column_comment
+         FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'inventory_settings' AND column_name = 'kind'"
+    )->fetch(PDO::FETCH_ASSOC);
+    if ($column === false || $column['is_nullable'] !== 'NO'
+        || $column['column_default'] !== null || $column['extra'] !== '' || $column['column_comment'] !== ''
+        || !in_array($column['column_type'], [INVENTORY_SETTINGS_LEGACY_TYPE, INVENTORY_SETTINGS_EXTENDED_TYPE], true)) {
+        throw new RuntimeException('Das Schema für Inventareinstellungen ist unbekannt oder unvollständig.');
+    }
+    return $column['column_type'] === INVENTORY_SETTINGS_EXTENDED_TYPE;
 }
 
 function settingId(mixed $value, bool $required = false): ?int
@@ -22,12 +47,15 @@ function settingId(mixed $value, bool $required = false): ?int
     return $id;
 }
 
-function inventorySetting(PDO $db, string $kind, ?int $id): ?array
+function inventorySetting(PDO $db, string $kind, ?int $id, bool $forUpdate = false): ?array
 {
+    if (in_array($kind, additionalSettingKinds(), true) && !inventoryAdditionalSettingsAvailable($db)) {
+        throw new RuntimeException('Die erweiterten Inventareinstellungen sind noch nicht eingerichtet.');
+    }
     if ($id === null) {
         return null;
     }
-    $query = $db->prepare('SELECT * FROM inventory_settings WHERE kind = ? AND id = ?');
+    $query = $db->prepare('SELECT * FROM inventory_settings WHERE kind = ? AND id = ?' . ($forUpdate ? ' FOR UPDATE' : ''));
     $query->execute([$kind, $id]);
     $row = $query->fetch();
     if (!$row) {
@@ -41,6 +69,9 @@ function inventorySettings(PDO $db, string $kind): array
     if (!isset(settingKinds()[$kind])) {
         throw new InvalidArgumentException('Ungültige Art der Inventareinstellung.');
     }
+    if (in_array($kind, additionalSettingKinds(), true) && !inventoryAdditionalSettingsAvailable($db)) {
+        throw new RuntimeException('Die erweiterten Inventareinstellungen sind noch nicht eingerichtet.');
+    }
     $query = $db->prepare('SELECT * FROM inventory_settings WHERE kind = ? ORDER BY name');
     $query->execute([$kind]);
     return $query->fetchAll();
@@ -50,6 +81,9 @@ function saveInventorySetting(PDO $db, string $kind, array $input, ?int $id): vo
 {
     if (!isset(settingKinds()[$kind])) {
         throw new InvalidArgumentException('Ungültige Art der Inventareinstellung.');
+    }
+    if (in_array($kind, additionalSettingKinds(), true) && !inventoryAdditionalSettingsAvailable($db)) {
+        throw new RuntimeException('Die erweiterten Inventareinstellungen sind noch nicht eingerichtet.');
     }
     $name = field($input, 'name', 100);
     $code = null;
@@ -102,6 +136,9 @@ function deleteInventorySetting(PDO $db, string $kind, int $id): void
 {
     if (!isset(settingKinds()[$kind])) {
         throw new InvalidArgumentException('Ungültige Art der Inventareinstellung.');
+    }
+    if (in_array($kind, additionalSettingKinds(), true) && !inventoryAdditionalSettingsAvailable($db)) {
+        throw new RuntimeException('Die erweiterten Inventareinstellungen sind noch nicht eingerichtet.');
     }
     $delete = $db->prepare('DELETE FROM inventory_settings WHERE id = ? AND kind = ?');
     $delete->execute([$id, $kind]);

@@ -36,4 +36,5 @@ dialog h3 { margin-top: 0; }
 table { border-collapse: collapse; width: 100%; background: white; display: block; overflow-x: auto; }
 th, td { padding: .6rem; border: 1px solid #d5d9df; text-align: left; }
 .error { background: #ffe4e4; padding: .8rem; }
+.totp-qr svg { display: block; width: min(100%, 20rem); height: auto; }
 :focus-visible { outline: 3px solid #b51a64; outline-offset: 2px; }

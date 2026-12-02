@@ -1,0 +1,710 @@
+<?php
+
+declare(strict_types=1);
+
+require_once dirname(__DIR__) . '/src/totp.php';
+require_once dirname(__DIR__) . '/src/inventory.php';
+
+$configPath = getenv('ITDOKU_2FA_TEST_CONFIG');
+$copyPath = getenv('ITDOKU_2FA_TEST_COPY');
+$testPort = getenv('ITDOKU_2FA_TEST_PORT');
+$testPort = $testPort === false ? '8000' : $testPort;
+if (!ctype_digit($testPort) || (int) $testPort < 1 || (int) $testPort > 65535) {
+    throw new RuntimeException('Ungültiger HTTP-Testport.');
+}
+if (!is_string($configPath) || !is_file($configPath) || !is_string($copyPath)
+    || !is_file($copyPath . '/install.token') || !is_file($copyPath . '/storage/totp.key')) {
+    throw new RuntimeException('Eine vorbereitete, isolierte Setup-Testkopie und Testdatenbank sind erforderlich.');
+}
+$config = json_decode((string) file_get_contents($configPath), true, 512, JSON_THROW_ON_ERROR);
+if (!is_array($config) || !is_int($config['port'] ?? null) || $config['port'] === 3307
+    || !is_string($config['password'] ?? null)) {
+    throw new RuntimeException('Ungültige Testdatenbankkonfiguration.');
+}
+$db = new PDO(
+    'mysql:host=127.0.0.1;port=' . $config['port'] . ';dbname=itdoku_2fa_test;charset=utf8mb4',
+    'itdoku_test',
+    $config['password'],
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]
+);
+if ((int) $db->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()')->fetchColumn() !== 0) {
+    throw new RuntimeException('Die isolierte Setup-Testdatenbank muss leer sein.');
+}
+
+function httpExpect(bool $condition, string $message): void
+{
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function testRequest(string $path, string &$cookie, ?array $form = null): array
+{
+    global $testPort;
+    $headers = ['Connection: close'];
+    if ($cookie !== '') {
+        $headers[] = 'Cookie: ' . $cookie;
+    }
+    if ($form !== null) {
+        $headers[] = 'Content-Type: application/x-www-form-urlencoded';
+    }
+    $context = stream_context_create(['http' => [
+        'method' => $form === null ? 'GET' : 'POST',
+        'header' => implode("\r\n", $headers),
+        'content' => $form === null ? '' : http_build_query($form),
+        'ignore_errors' => true,
+        'follow_location' => 0,
+        'timeout' => 5,
+    ]]);
+    $body = file_get_contents('http://127.0.0.1:' . $testPort . $path, false, $context);
+    if ($body === false || !isset($http_response_header[0])
+        || !preg_match('/\AHTTP\/\S+ (\d{3})/', $http_response_header[0], $status)) {
+        throw new RuntimeException('HTTP-Testserver antwortet nicht.');
+    }
+    foreach ($http_response_header as $header) {
+        if (preg_match('/\ASet-Cookie:\s*([^;]+)/i', $header, $match)) {
+            $cookie = $match[1];
+        }
+    }
+    return [(int) $status[1], $body];
+}
+
+function testCsrf(string $html): string
+{
+    if (!preg_match('/name="csrf" value="([0-9a-f]{64})"/', $html, $match)) {
+        throw new RuntimeException('CSRF-Token fehlt.');
+    }
+    return $match[1];
+}
+
+function testSecret(string $html): string
+{
+    if (!preg_match('/<strong>([A-Z2-7]{32})<\/strong>/', $html, $match)) {
+        throw new RuntimeException('Einrichtungsschlüssel fehlt.');
+    }
+    return $match[1];
+}
+
+function expectQrMarkup(string $html, string $secret, string $accountAttribute): void
+{
+    httpExpect(str_contains($html, 'src="/vendor/qrcode-generator.js"')
+        && str_contains($html, 'src="/totp-qr.js"')
+        && str_contains($html, 'data-totp-secret="' . $secret . '"')
+        && str_contains($html, $accountAttribute), 'QR-Einrichtung oder Kontozuordnung fehlt.');
+}
+
+function testRecoveryCodes(string $html): array
+{
+    preg_match_all('/<code>([0-9A-F]{8}(?:-[0-9A-F]{8}){3})<\/code>/', $html, $matches);
+    httpExpect(count($matches[1]) === 10, 'Wiederherstellungscodes fehlen.');
+    return $matches[1];
+}
+
+function testLogin(string &$cookie, string $username, string $password): array
+{
+    [$status, $html] = testRequest('/', $cookie);
+    httpExpect($status === 200, 'Anmeldeseite nicht erreichbar.');
+    [$status] = testRequest('/', $cookie, [
+        'csrf' => testCsrf($html), 'action' => 'login', 'Benutzername' => $username, 'password' => $password,
+    ]);
+    httpExpect($status === 303, 'Passwortanmeldung fehlgeschlagen.');
+    return testRequest('/?konten=1', $cookie);
+}
+
+$cookie = '';
+[$status, $html] = testRequest('/setup.php', $cookie);
+httpExpect($status === 200, 'Setup nicht erreichbar.');
+$secret = testSecret($html);
+expectQrMarkup($html, $secret, 'data-username-input="setup-username"');
+$username = 'test-admin-' . bin2hex(random_bytes(6));
+$password = 'test-password-' . bin2hex(random_bytes(8));
+$setup = [
+    'csrf' => testCsrf($html), 'token' => trim((string) file_get_contents($copyPath . '/install.token')),
+    'db_password' => $config['password'], 'username' => $username, 'password' => $password,
+    'confirmation' => $password, 'totp_code' => 'not-a-code',
+];
+[$status] = testRequest('/setup.php', $cookie, $setup);
+httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()')->fetchColumn() === 0,
+    'Ungültiger Setup-Code wurde angenommen oder veränderte die Datenbank.');
+$setup['totp_code'] = totpCodeForCounter($secret, intdiv(time(), 30));
+[$status, $html] = testRequest('/setup.php', $cookie, $setup);
+httpExpect($status === 200 && !is_file($copyPath . '/install.token'), 'Setup mit 2FA ist fehlgeschlagen.');
+$recovery = testRecoveryCodes($html);
+[$status] = testRequest('/setup.php', $cookie);
+httpExpect($status === 404, 'Setup wurde nach Abschluss nicht gesperrt.');
+
+$query = $db->prepare('SELECT id FROM app_users WHERE username = ?');
+$query->execute([$username]);
+$adminId = (int) $query->fetchColumn();
+$probeCookie = '';
+[$status, $probePage] = testRequest('/', $probeCookie);
+[$status] = testRequest('/', $probeCookie, [
+    'csrf' => testCsrf($probePage), 'action' => 'login', 'Benutzername' => 'missing-' . bin2hex(random_bytes(6)), 'password' => 'invalid',
+]);
+$probePage = testRequest('/', $probeCookie)[1];
+[$status] = testRequest('/', $probeCookie, [
+    'csrf' => testCsrf($probePage), 'action' => 'login', 'Benutzername' => '2fa:' . $adminId, 'password' => 'invalid',
+]);
+$probe = $db->prepare('SELECT COUNT(*) FROM login_attempts WHERE username = ?');
+$probe->execute(['2fa:' . $adminId]);
+httpExpect($status === 400 && (int) $probe->fetchColumn() === 0, 'Ein ungültiger Benutzername sperrte die 2FA-Prüfung.');
+
+$cookie = '';
+[$status, $html] = testLogin($cookie, $username, $password);
+httpExpect($status === 200 && str_contains($html, 'Zwei-Faktor-Anmeldung') && !str_contains($html, '<h2>Benutzerkonten</h2>'),
+    'Passwort allein gewährte Administratorzugriff.');
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($html), 'action' => 'create_user', 'new_username' => 'blocked',
+]);
+httpExpect($status === 403, 'Unvollständige Anmeldung erlaubte eine geschützte Aktion.');
+[$status, $html] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($html), 'action' => 'two_factor_verify', 'code' => 'invalid',
+]);
+httpExpect($status === 400, 'Ungültiger 2FA-Code wurde akzeptiert.');
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($html), 'action' => 'two_factor_verify', 'code' => $recovery[0],
+]);
+httpExpect($status === 303, 'Wiederherstellungscode wurde nicht akzeptiert.');
+[$status, $adminPage] = testRequest('/?konten=1', $cookie);
+httpExpect($status === 200 && str_contains($adminPage, '<h2>Benutzerkonten</h2>')
+    && str_contains($adminPage, 'mindestens zwei aktive')
+    && !str_contains($adminPage, 'can_manage_handover') && !str_contains($adminPage, 'Ausgaberecht'),
+    'Administratorzugriff, Warnung oder Deaktivierung des Ausgaberechts fehlerhaft.');
+[$status, $auditPage] = testRequest('/?protokoll=1', $cookie);
+httpExpect($status === 200 && str_contains($auditPage, 'Sicherheits- und Änderungsprotokoll')
+    && str_contains($auditPage, 'login failed') && str_contains($auditPage, 'two factor login succeeded')
+    && !str_contains($auditPage, $password), 'Audit-Protokollseite oder vertrauliche Anmeldedatentrennung fehlerhaft.');
+
+$db->exec('ALTER TABLE inventory_settings MODIFY COLUMN kind ' . INVENTORY_SETTINGS_LEGACY_TYPE . ' NOT NULL');
+try {
+    [$status, $oldSettings] = testRequest('/?stammdaten=status', $cookie);
+    httpExpect($status === 200 && str_contains($oldSettings, 'Status-, Zustands- und Standorteinstellungen sind noch nicht eingerichtet.')
+        && !str_contains($oldSettings, 'name="action" value="save_inventory_setting"'),
+        'Fehlende Erweiterung der Inventareinstellungen wurde nicht angezeigt.');
+    [$status] = testRequest('/?stammdaten=status', $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'save_inventory_setting', 'kind' => 'status', 'name' => 'Nicht angelegt',
+    ]);
+    httpExpect($status === 503, 'Eine neue Einstellungsart konnte ohne Migration gespeichert werden.');
+    [$status, $oldDeviceForm] = testRequest('/?neu=1', $cookie);
+    httpExpect($status === 200 && str_contains($oldDeviceForm, 'Gerät anlegen'),
+        'Das alte Schema unterbrach die bisherige Geräteanlage.');
+} finally {
+    $db->exec('ALTER TABLE inventory_settings MODIFY COLUMN kind ' . INVENTORY_SETTINGS_EXTENDED_TYPE . ' NOT NULL');
+}
+[$status, $settingsPage] = testRequest('/?inventareinstellungen=1', $cookie);
+httpExpect($status === 200 && str_contains($settingsPage, '?stammdaten=status')
+    && str_contains($settingsPage, '?stammdaten=condition') && str_contains($settingsPage, '?stammdaten=location'),
+    'Die neuen Inventareinstellungen sind nicht erreichbar.');
+foreach (['status' => 'Status & Test', 'condition' => 'Zustand & Test', 'location' => 'Standort & Test'] as $kind => $name) {
+    [$status] = testRequest('/?stammdaten=' . $kind, $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'save_inventory_setting', 'kind' => $kind, 'name' => $name,
+    ]);
+    httpExpect($status === 303, 'Inventareinstellung konnte nicht angelegt werden: ' . $kind);
+    $query = $db->prepare('SELECT id FROM inventory_settings WHERE kind = ? AND name = ?');
+    $query->execute([$kind, $name]);
+    $settingId = (int) $query->fetchColumn();
+    [$status, $settingPage] = testRequest('/?stammdaten=' . $kind, $cookie);
+    httpExpect($status === 200 && str_contains($settingPage, str_replace('&', '&amp;', $name)),
+        'Inventareinstellung wurde nicht sicher angezeigt: ' . $kind);
+    [$status] = testRequest('/?stammdaten=' . $kind, $cookie, [
+        'csrf' => testCsrf($settingPage), 'action' => 'save_inventory_setting', 'kind' => $kind, 'name' => $name,
+    ]);
+    httpExpect($status === 400, 'Doppelte Inventareinstellung wurde angenommen: ' . $kind);
+    [$status] = testRequest('/?stammdaten=' . $kind . '&edit=' . $settingId, $cookie, [
+        'csrf' => testCsrf($settingPage), 'action' => 'save_inventory_setting', 'kind' => $kind,
+        'setting_id' => (string) $settingId, 'name' => $name . ' neu',
+    ]);
+    $query->execute([$kind, $name . ' neu']);
+    httpExpect($status === 303 && (int) $query->fetchColumn() === $settingId,
+        'Inventareinstellung konnte nicht umbenannt werden: ' . $kind);
+    [$status] = testRequest('/?stammdaten=' . $kind, $cookie, [
+        'csrf' => testCsrf($settingPage), 'action' => 'delete_inventory_setting', 'kind' => $kind,
+        'setting_id' => (string) $settingId, 'confirm_delete' => '1',
+    ]);
+    $query->execute([$kind, $name . ' neu']);
+    httpExpect($status === 303 && $query->fetchColumn() === false,
+        'Inventareinstellung konnte nicht gelöscht werden: ' . $kind);
+}
+
+$anonymous = '';
+[$status, $anonymousPage] = testRequest('/?etiketten=1', $anonymous);
+httpExpect($status === 200 && !str_contains($anonymousPage, '<h2>Etiketten-Wiedervorlage</h2>'),
+    'Nicht angemeldeter Zugriff zeigte die Etikettenliste.');
+[$status] = testRequest('/?etiketten=1', $anonymous, [
+    'csrf' => testCsrf($anonymousPage), 'action' => 'complete_inventory_label', 'expansion_id' => '1', 'identity_id' => '1',
+]);
+httpExpect($status === 403, 'Nicht angemeldeter Zugriff konnte Etiketteneinträge bearbeiten.');
+[$status, $labelPage] = testRequest('/?etiketten=1', $cookie);
+httpExpect($status === 200 && str_contains($labelPage, 'Keine Etiketteneinträge vorhanden.'),
+    'Leere Etiketten-Wiedervorlage fehlt.');
+$db->exec('RENAME TABLE inventory_position_expansion_items TO test_hidden_position_items,
+    inventory_position_expansions TO test_hidden_position_expansions, inventory_position_state TO test_hidden_position_state');
+try {
+    [$status, $missingLabels] = testRequest('/?etiketten=1', $cookie);
+    httpExpect($status === 200 && str_contains($missingLabels, 'Die Etiketten-Wiedervorlage ist noch nicht eingerichtet.'),
+        'Fehlende Erweiterungstabellen wurden nicht angezeigt.');
+    [$status] = testRequest('/?etiketten=1', $cookie, [
+        'csrf' => testCsrf($labelPage), 'action' => 'complete_inventory_label', 'expansion_id' => '1', 'identity_id' => '1',
+    ]);
+    httpExpect($status === 503, 'Etikett ohne Erweiterungstabellen konnte bearbeitet werden.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_position_state TO inventory_position_state,
+        test_hidden_position_expansions TO inventory_position_expansions, test_hidden_position_items TO inventory_position_expansion_items');
+}
+$db->exec('RENAME TABLE inventory_position_expansion_items TO test_hidden_position_items');
+try {
+    [$status] = testRequest('/?etiketten=1', $cookie);
+    httpExpect($status === 503, 'Unvollständiges Erweiterungsschema wurde nicht abgewiesen.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_position_items TO inventory_position_expansion_items');
+}
+
+$labelDevice = saveDevice($db, ['Inventarnummer' => 'LNB01PC001'], null);
+$labelIdentity = inventoryHistoryRegister($db, $labelDevice);
+$deletedDevice = saveDevice($db, ['Inventarnummer' => 'E0101MO001'], null);
+$deletedIdentity = inventoryHistoryRegister($db, $deletedDevice);
+$otherLabelDevice = saveDevice($db, ['Inventarnummer' => 'LNB01PC002'], null);
+$otherLabelIdentity = inventoryHistoryRegister($db, $otherLabelDevice);
+$firstExpansion = inventoryHistoryExpandPositions($db, $adminId)['id'];
+$secondExpansion = inventoryHistoryExpandPositions($db, $adminId)['id'];
+$db->beginTransaction();
+inventoryNumberingLock($db);
+$db->prepare('UPDATE inventory_number_history SET retired_at = UTC_TIMESTAMP(6) WHERE active_identity_id = ?')
+    ->execute([$deletedIdentity]);
+$db->prepare('UPDATE inventory_identities SET device_id = NULL, deleted_at = UTC_TIMESTAMP(6) WHERE id = ?')
+    ->execute([$deletedIdentity]);
+$db->prepare('DELETE FROM devices WHERE id = ?')->execute([$deletedDevice]);
+$db->commit();
+[$status, $labelPage] = testRequest('/?etiketten=1', $cookie);
+httpExpect($status === 200 && str_contains($labelPage, 'LNB01PC001')
+    && str_contains($labelPage, 'LNB01PC0001') && str_contains($labelPage, 'LNB01PC00001')
+    && str_contains($labelPage, 'Die Nummer wurde inzwischen geändert.')
+    && str_contains($labelPage, 'Offen – Gerät gelöscht, keine Etikettierung möglich')
+    && substr_count($labelPage, 'name="action" value="complete_inventory_label"') === 4,
+    'Erweiterungen, aktuelle Nummer oder gelöschtes Gerät werden nicht korrekt angezeigt.');
+[$status] = testRequest('/?etiketten=1', $cookie, [
+    'csrf' => 'invalid', 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $firstExpansion, 'identity_id' => (string) $labelIdentity,
+]);
+httpExpect($status === 400, 'Etikettenänderung ohne gültigen CSRF-Schutz wurde akzeptiert.');
+[$status] = testRequest('/?etiketten=1', $cookie, [
+    'csrf' => testCsrf($labelPage), 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $secondExpansion, 'identity_id' => (string) $deletedIdentity,
+]);
+httpExpect($status === 400, 'Ein gelöschtes Gerät konnte als etikettiert markiert werden.');
+[$status] = testRequest('/?etiketten=1', $cookie, [
+    'csrf' => testCsrf($labelPage), 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $secondExpansion, 'identity_id' => (string) $labelIdentity,
+]);
+$item = $db->prepare('SELECT relabeled_at FROM inventory_position_expansion_items WHERE expansion_id = ? AND identity_id = ?');
+$item->execute([$secondExpansion, $labelIdentity]);
+$completedAt = $item->fetchColumn();
+$item->execute([$firstExpansion, $labelIdentity]);
+httpExpect($status === 303 && is_string($completedAt) && $item->fetchColumn() === null,
+    'Einzelnes Erledigen änderte nicht den richtigen Erweiterungsschritt.');
+$auditLabel = $db->prepare("SELECT COUNT(*) FROM audit_events WHERE event_type = 'inventory_label_completed' AND entity_id = ?");
+$auditLabel->execute([$secondExpansion . ':' . $labelIdentity]);
+httpExpect((int) $auditLabel->fetchColumn() === 1, 'Das Erledigen wurde nicht protokolliert.');
+[$status, $labelPage] = testRequest('/?etiketten=1', $cookie);
+httpExpect($status === 200 && str_contains($labelPage, 'Erledigt am')
+    && substr_count($labelPage, 'name="action" value="complete_inventory_label"') === 3,
+    'Erledigter Eintrag wird nicht angezeigt oder bleibt bearbeitbar.');
+[$status] = testRequest('/?etiketten=1', $cookie, [
+    'csrf' => testCsrf($labelPage), 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $secondExpansion, 'identity_id' => (string) $labelIdentity,
+]);
+$auditLabel->execute([$secondExpansion . ':' . $labelIdentity]);
+httpExpect($status === 400 && (int) $auditLabel->fetchColumn() === 1, 'Wiederholung erzeugte eine zweite Erledigung.');
+
+$db->exec('RENAME TABLE inventory_numbering_lock TO test_hidden_numbering_lock');
+try {
+    [$status, $missingLock] = testRequest('/?geraete=1', $cookie);
+    httpExpect($status === 200 && str_contains($missingLock, 'Die Sperre für Inventarnummern ist noch nicht eingerichtet.'),
+        'Fehlende Nummernsperre wurde nicht angezeigt.');
+    $fallbackNumber = 'TEST-LOCK-FALLBACK-' . bin2hex(random_bytes(6));
+    [$status] = testRequest('/', $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'manual',
+        'Inventarnummer' => $fallbackNumber,
+    ]);
+    httpExpect($status === 303, 'Geräteanlage ohne Sperrtabelle wurde unerwartet unterbrochen.');
+    $query = $db->prepare('SELECT COUNT(*) FROM inventory_number_history WHERE inventory_number = ?');
+    $query->execute([$fallbackNumber]);
+    httpExpect((int) $query->fetchColumn() === 1, 'Historie ohne Sperrtabelle wurde nicht gespeichert.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_numbering_lock TO inventory_numbering_lock');
+}
+$db->exec('RENAME TABLE inventory_room_aliases TO test_hidden_room_aliases, inventory_rooms TO test_hidden_rooms');
+try {
+    [$status, $missingRooms] = testRequest('/?raeume=1', $cookie);
+    httpExpect($status === 200 && str_contains($missingRooms, 'Die Raumverwaltung ist noch nicht eingerichtet.'),
+        'Fehlende Raumtabellen wurden nicht angezeigt.');
+    [$status] = testRequest('/?raeume=1', $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'save_inventory_room', 'code' => 'E01', 'name' => 'Test',
+    ]);
+    httpExpect($status === 503, 'Raumanlage ohne Raumtabellen wurde nicht gesperrt.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_rooms TO inventory_rooms, test_hidden_room_aliases TO inventory_room_aliases');
+}
+$db->exec('RENAME TABLE inventory_room_aliases TO test_hidden_room_aliases');
+try {
+    [$status] = testRequest('/?raeume=1', $cookie);
+    httpExpect($status === 503, 'Unvollständiges Raumschema wurde nicht abgewiesen.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_room_aliases TO inventory_room_aliases');
+}
+[$status, $roomPage] = testRequest('/?raeume=1', $cookie);
+httpExpect($status === 200 && str_contains($roomPage, 'Räume verwalten'), 'Raumverwaltung fehlt.');
+[$status] = testRequest('/?raeume=1&raumsuche%5B%5D=invalid', $cookie);
+httpExpect($status === 400, 'Ungültiges Raumsuchformat wurde akzeptiert.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room', 'code' => 'ABC', 'name' => 'Ungültiger Raum',
+]);
+httpExpect($status === 400, 'Raumkürzel ohne Ziffer wurde angenommen.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room', 'code' => 'e01', 'name' => 'Alter Raum_%!',
+]);
+httpExpect($status === 303, 'Raum konnte nicht angelegt werden.');
+$query = $db->prepare('SELECT id FROM inventory_rooms WHERE code = ?');
+$query->execute(['E01']);
+$roomId = (int) $query->fetchColumn();
+httpExpect($roomId > 0, 'Raumkürzel wurde nicht dauerhaft gespeichert.');
+[$status] = testRequest('/?raeume=1&edit=' . $roomId, $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room',
+    'room_id' => (string) $roomId, 'code' => 'E02', 'name' => 'Neuer Raum',
+]);
+httpExpect($status === 400, 'Ein Raumkürzel konnte geändert werden.');
+[$status] = testRequest('/?raeume=1&edit=' . $roomId, $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room',
+    'room_id' => (string) $roomId, 'code' => 'E01', 'name' => 'Neuer Raum',
+]);
+httpExpect($status === 303, 'Raumname konnte nicht geändert werden.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room', 'code' => 'E02', 'name' => 'Anderer Raum',
+]);
+httpExpect($status === 303, 'Zweiter Raum konnte nicht angelegt werden.');
+[$status] = testRequest('/?raeume=1&edit=' . $roomId, $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room',
+    'room_id' => (string) $roomId, 'code' => 'E01', 'name' => 'Anderer Raum',
+]);
+$query = $db->prepare('SELECT COUNT(*) FROM inventory_room_aliases WHERE room_id = ? AND name = ?');
+$query->execute([$roomId, 'Neuer Raum']);
+httpExpect($status === 400 && (int) $query->fetchColumn() === 0,
+    'Fehlgeschlagene Raumumbenennung hinterließ einen Alias.');
+[$status, $aliasPage] = testRequest('/?raeume=1&raumsuche=' . rawurlencode('Alter Raum_%!'), $cookie);
+httpExpect($status === 200 && str_contains($aliasPage, 'Neuer Raum') && str_contains($aliasPage, 'E01'),
+    'Früherer Raumname ist nicht suchbar.');
+[$status, $aliasPage] = testRequest('/?raeume=1&raumsuche=' . rawurlencode('Alter Raum__!'), $cookie);
+httpExpect($status === 200 && !str_contains($aliasPage, 'Neuer Raum'), 'Raumsuche behandelte einen Platzhalter nicht wörtlich.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'set_inventory_room_active',
+    'room_id' => (string) $roomId, 'active' => '0',
+]);
+httpExpect($status === 303, 'Raum konnte nicht deaktiviert werden.');
+[$status, $disabledRoom] = testRequest('/?raeume=1', $cookie);
+httpExpect($status === 200 && str_contains($disabledRoom, 'Deaktiviert'), 'Deaktivierter Raum fehlt.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'save_inventory_room', 'code' => 'E01', 'name' => 'Anderer Raum',
+]);
+httpExpect($status === 400, 'Kürzel eines deaktivierten Raums wurde erneut vergeben.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($roomPage), 'action' => 'set_inventory_room_active',
+    'room_id' => (string) $roomId, 'active' => '1',
+]);
+httpExpect($status === 303, 'Der ursprüngliche Raum konnte nicht wieder aktiviert werden.');
+
+$oldNumber = 'TEST-OLD-' . bin2hex(random_bytes(6));
+$newNumber = 'TEST-NEW-' . bin2hex(random_bytes(6));
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'manual',
+    'Inventarnummer' => $oldNumber,
+]);
+httpExpect($status === 303, 'Gerät mit manueller Inventarnummer konnte nicht angelegt werden.');
+$query = $db->prepare('SELECT id FROM devices WHERE inventory_number = ?');
+$query->execute([$oldNumber]);
+$historyDeviceId = (int) $query->fetchColumn();
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'id' => (string) $historyDeviceId,
+    'Inventarnummer' => $newNumber, 'Seriennummer' => 'serial_%!-unique',
+    'Produktname' => 'Testprodukt-Suche', 'Modell' => 'Testmodell-Suche',
+]);
+httpExpect($status === 303, 'Inventarnummer konnte nicht geändert werden.');
+$query = $db->prepare(
+    'SELECT d.inventory_number, h.retired_at FROM inventory_number_history h
+     JOIN inventory_identities i ON i.id = h.identity_id JOIN devices d ON d.id = i.device_id
+     WHERE h.inventory_number = ?'
+);
+$query->execute([$oldNumber]);
+$previous = $query->fetch();
+httpExpect($previous !== false && $previous['inventory_number'] === $newNumber && $previous['retired_at'] !== null,
+    'Frühere Inventarnummer wurde nicht dem Gerät zugeordnet.');
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'manual',
+    'Inventarnummer' => $oldNumber,
+]);
+httpExpect($status === 400, 'Eine frühere Inventarnummer wurde erneut vergeben.');
+$query = $db->prepare('SELECT COUNT(*) FROM devices WHERE inventory_number = ?');
+$query->execute([$oldNumber]);
+httpExpect((int) $query->fetchColumn() === 0, 'Abgewiesenes Gerät wurde trotzdem angelegt.');
+
+$areaCode = 'Z' . strtoupper(bin2hex(random_bytes(3)));
+$db->prepare("INSERT INTO inventory_settings (kind, name, code) VALUES ('area', ?, ?)")
+    ->execute(['Testbereich ' . $areaCode, $areaCode]);
+$areaId = (int) $db->lastInsertId();
+$categoryId = (int) $db->query("SELECT id FROM inventory_settings WHERE kind = 'category' AND name = 'iMac'")->fetchColumn();
+$autoForm = [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'automatic',
+    'area_id' => (string) $areaId, 'category_id' => (string) $categoryId, 'Charge' => '1',
+];
+[$status] = testRequest('/', $cookie, $autoForm);
+httpExpect($status === 303, 'Automatische Inventarnummer konnte nicht gespeichert werden.');
+$autoNumber = $areaCode . '1PC01';
+$query->execute([$autoNumber]);
+httpExpect((int) $query->fetchColumn() === 1, 'Automatische Inventarnummer fehlt.');
+$query = $db->prepare('SELECT id FROM devices WHERE inventory_number = ?');
+$query->execute([$autoNumber]);
+$autoId = (int) $query->fetchColumn();
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'id' => (string) $autoId,
+    'area_id' => (string) $areaId, 'category_id' => (string) $categoryId,
+    'Inventarnummer' => 'TEST-AUTO-NEW-' . bin2hex(random_bytes(6)),
+]);
+httpExpect($status === 303, 'Automatisch nummeriertes Gerät konnte nicht geändert werden.');
+[$status] = testRequest('/', $cookie, $autoForm);
+httpExpect($status === 303, 'Historische Nummer verhinderte eine neue automatische Vergabe.');
+$query->execute([$areaCode . '1PC02']);
+httpExpect($query->fetchColumn() !== false, 'Automatische Vergabe übersprang die historische Nummer nicht.');
+
+$db->prepare('UPDATE devices SET serial_number = ? WHERE inventory_number = ?')
+    ->execute(['serialXXother', $areaCode . '1PC02']);
+[$status, $allDevices] = testRequest('/?geraete=1', $cookie);
+httpExpect($status === 200 && str_contains($allDevices, $newNumber)
+    && str_contains($allDevices, $areaCode . '1PC02'), 'Leere Suche zeigt nicht alle Geräte.');
+[$status, $sharedPrefix] = testRequest('/?geraete=1&suche=TEST-', $cookie);
+httpExpect($status === 200 && substr_count($sharedPrefix, 'href="/?id=' . $historyDeviceId . '"') === 1,
+    'Mehrere passende Inventarnummern erzeugten doppelte Geräte.');
+foreach ([$oldNumber, $newNumber, 'serial_%', 'serial_%!', 'Testprodukt-Suche', 'Testmodell-Suche'] as $term) {
+    [$status, $searchPage] = testRequest('/?geraete=1&suche=' . rawurlencode($term), $cookie);
+    httpExpect($status === 200 && str_contains($searchPage, $newNumber)
+        && !str_contains($searchPage, $areaCode . '1PC02'), 'Inventarsuche lieferte nicht das erwartete Gerät.');
+}
+[$status, $searchPage] = testRequest('/?geraete=1&suche=' . rawurlencode('serial_X'), $cookie);
+httpExpect($status === 200 && !str_contains($searchPage, $newNumber)
+    && str_contains($searchPage, 'Keine passenden Geräte gefunden.'), 'Suchbegriff wurde als SQL-Platzhalter behandelt.');
+[$status] = testRequest('/?geraete=1&suche%5B%5D=invalid', $cookie);
+httpExpect($status === 400, 'Ungültiges Suchformat wurde akzeptiert.');
+[$status] = testRequest('/?geraete=1&suche=' . str_repeat('x', 151), $cookie);
+httpExpect($status === 400, 'Zu langer Suchbegriff wurde akzeptiert.');
+[$status] = testRequest('/?geraete=1&suche=%FF', $cookie);
+httpExpect($status === 400, 'Ungültiges UTF-8 wurde akzeptiert.');
+[$status, $escapedSearch] = testRequest('/?geraete=1&suche=' . rawurlencode('<script>'), $cookie);
+httpExpect($status === 200 && str_contains($escapedSearch, '&lt;script&gt;')
+    && !str_contains($escapedSearch, '<script>'), 'Suchbegriff wurde nicht HTML-maskiert.');
+[$status, $anonymousSearch] = testRequest('/?geraete=1&suche=' . rawurlencode($oldNumber), $probeCookie);
+httpExpect($status === 200 && !str_contains($anonymousSearch, $newNumber), 'Unangemeldete Suche zeigte Inventardaten.');
+$deletedNumber = 'TEST-DELETED-' . bin2hex(random_bytes(6));
+$db->exec("INSERT INTO inventory_identities (device_id, deleted_at) VALUES (NULL, '2026-01-02 03:04:05')");
+$deletedIdentity = (int) $db->lastInsertId();
+$db->prepare('INSERT INTO inventory_number_history (inventory_number, identity_id, retired_at) VALUES (?, ?, NOW(6))')
+    ->execute([$deletedNumber, $deletedIdentity]);
+[$status, $deletedSearch] = testRequest('/?geraete=1&suche=' . rawurlencode($deletedNumber), $cookie);
+httpExpect($status === 200 && str_contains($deletedSearch, 'Historie gelöschter Geräte')
+    && str_contains($deletedSearch, $deletedNumber) && str_contains($deletedSearch, '2026-01-02 03:04:05'),
+    'Minimierte Historie eines gelöschten Geräts fehlt.');
+$db->exec('RENAME TABLE inventory_number_history TO test_hidden_number_history, inventory_identities TO test_hidden_identities');
+try {
+    [$status, $withoutHistory] = testRequest('/?geraete=1&suche=' . rawurlencode('Testprodukt-Suche'), $cookie);
+    httpExpect($status === 200 && str_contains($withoutHistory, $newNumber)
+        && str_contains($withoutHistory, 'Die Inventarnummernhistorie ist noch nicht eingerichtet.'),
+        'Suche ohne Historientabellen oder Warnung fehlgeschlagen.');
+    [$status, $withoutHistory] = testRequest('/?geraete=1&suche=' . rawurlencode($oldNumber), $cookie);
+    httpExpect($status === 200 && !str_contains($withoutHistory, $newNumber),
+        'Suche ohne Historientabellen zeigte ein nicht passendes Gerät.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_identities TO inventory_identities, test_hidden_number_history TO inventory_number_history');
+}
+
+$otherName = 'test-user-' . bin2hex(random_bytes(6));
+$otherPassword = 'other-password-' . bin2hex(random_bytes(8));
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'create_user', 'new_username' => $otherName,
+    'new_password' => $otherPassword, 'confirm_password' => $otherPassword, 'two_factor_profile' => 'read_only',
+    'can_manage_handover' => '1',
+]);
+httpExpect($status === 403, 'Deaktiviertes Ausgaberecht konnte vergeben werden.');
+$query = $db->prepare('SELECT COUNT(*) FROM app_users WHERE username = ?');
+$query->execute([$otherName]);
+httpExpect((int) $query->fetchColumn() === 0, 'Abgewiesener Antrag legte ein Konto an.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'create_user', 'new_username' => $otherName,
+    'new_password' => $otherPassword, 'confirm_password' => $otherPassword, 'two_factor_profile' => 'read_only',
+]);
+httpExpect($status === 303, 'Konto konnte nicht angelegt werden.');
+$query = $db->prepare('SELECT id FROM app_users WHERE username = ?');
+$query->execute([$otherName]);
+$otherId = (int) $query->fetchColumn();
+$db->prepare('UPDATE app_users SET can_manage_handover = 1 WHERE id = ?')->execute([$otherId]);
+$db->prepare("INSERT INTO devices (inventory_number, category, model, location, device_condition, notes)
+    VALUES (?, '', '', '', 'Gut', '')")->execute(['test-device-' . bin2hex(random_bytes(6))]);
+$deviceId = (int) $db->lastInsertId();
+$db->prepare("INSERT INTO handovers (device_id, recipient_id, recipient_class, kind, handed_over_on)
+    VALUES (?, 'test-private-recipient', 'test-class', 'loan', '2026-01-01')")->execute([$deviceId]);
+$otherCookie = '';
+[$status, $otherPage] = testLogin($otherCookie, $otherName, $otherPassword);
+httpExpect($status === 200 && str_contains($otherPage, 'dringend empfohlen'), 'Freiwilliger 2FA-Hinweis fehlt.');
+[$status] = testRequest('/?stammdaten=status', $otherCookie);
+httpExpect($status === 403, 'Konto ohne Einstellungsrecht konnte Status verwalten.');
+[$status] = testRequest('/?stammdaten=status', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'save_inventory_setting', 'kind' => 'status', 'name' => 'Nicht erlaubt',
+]);
+httpExpect($status === 403, 'Konto ohne Einstellungsrecht konnte Status anlegen.');
+[$status, $otherLabels] = testRequest('/?etiketten=1', $otherCookie);
+httpExpect($status === 200 && str_contains($otherLabels, 'LNB01PC00002'),
+    'Ein normales angemeldetes Konto kann die Etikettenliste nicht einsehen.');
+[$status] = testRequest('/?etiketten=1', $otherCookie, [
+    'csrf' => testCsrf($otherLabels), 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $firstExpansion, 'identity_id' => (string) $otherLabelIdentity,
+]);
+$item->execute([$firstExpansion, $otherLabelIdentity]);
+httpExpect($status === 303 && is_string($item->fetchColumn()),
+    'Ein normales angemeldetes Konto konnte einen Etiketteneintrag nicht erledigen.');
+[$status] = testRequest('/?raeume=1', $otherCookie);
+httpExpect($status === 403, 'Konto ohne Inventareinstellungsrecht konnte Räume verwalten.');
+[$status] = testRequest('/?raeume=1', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'save_inventory_room', 'code' => 'E99', 'name' => 'Nicht erlaubt',
+]);
+httpExpect($status === 403, 'Konto ohne Inventareinstellungsrecht konnte Räume anlegen.');
+[$status, $devicePage] = testRequest('/?id=' . $deviceId, $otherCookie);
+httpExpect($status === 200 && !str_contains($devicePage, 'test-private-recipient')
+    && !str_contains($devicePage, 'Ausgabe und Rücknahme') && !str_contains($devicePage, 'Ausgabeverlauf'),
+    'Deaktivierte Ausgabe oder historische Daten werden angezeigt.');
+[$status, $inventoryPage] = testRequest('/?geraete=1', $otherCookie);
+httpExpect($status === 200 && !str_contains($inventoryPage, 'Ausgegeben'),
+    'Deaktivierter Ausgabestatus wird angezeigt.');
+foreach (['handover', 'return'] as $action) {
+    [$status] = testRequest('/?id=' . $deviceId, $otherCookie, [
+        'csrf' => testCsrf($devicePage), 'action' => $action, 'id' => (string) $deviceId,
+        'Schülerinnenkennung' => 'test-new-recipient', 'Klasse' => 'test', 'Art' => 'loan',
+        'Ausgabedatum' => '2026-02-01', 'Rückgabedatum' => '2026-02-01', 'Rückgabezustand' => 'Test',
+    ]);
+    httpExpect($status === 403, 'Deaktivierte Ausgabe oder Rücknahme wurde nicht gesperrt.');
+}
+$query = $db->prepare('SELECT recipient_id, returned_on FROM handovers WHERE device_id = ?');
+$query->execute([$deviceId]);
+$handoverRows = $query->fetchAll();
+httpExpect(count($handoverRows) === 1 && $handoverRows[0]['recipient_id'] === 'test-private-recipient'
+    && $handoverRows[0]['returned_on'] === null, 'Vorhandene Ausgabedaten wurden verändert.');
+[$status, $unauthorizedAudit] = testRequest('/?protokoll=1', $otherCookie);
+httpExpect($status === 403 && !str_contains($unauthorizedAudit, 'Sicherheits- und Änderungsprotokoll'),
+    'Nichtadministratives Konto konnte das Audit-Protokoll lesen.');
+[$status] = testRequest('/', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'create_user', 'new_username' => 'blocked',
+]);
+httpExpect($status === 403, 'Nichtadministratives Konto konnte Benutzerverwaltung aufrufen.');
+
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_two_factor_required', 'two_factor_profile' => 'read_only', 'required' => '1',
+]);
+httpExpect($status === 303, 'Profilpflicht konnte nicht aktiviert werden.');
+[$status] = testRequest('/', $otherCookie, ['csrf' => testCsrf($otherPage), 'action' => 'logout']);
+httpExpect($status === 303, 'Abmeldung fehlgeschlagen.');
+$otherCookie = '';
+[$status, $otherPage] = testLogin($otherCookie, $otherName, $otherPassword);
+httpExpect($status === 200 && str_contains($otherPage, 'Zwei-Faktor-Anmeldung einrichten'),
+    'Profilpflicht leitete nicht zur Einrichtung.');
+$otherSecret = testSecret($otherPage);
+expectQrMarkup($otherPage, $otherSecret, 'data-username="' . $otherName . '"');
+[$status] = testRequest('/', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'two_factor_enroll',
+    'code' => totpCodeForCounter($otherSecret, intdiv(time(), 30)),
+]);
+httpExpect($status === 303, 'Verpflichtende 2FA-Einrichtung fehlgeschlagen.');
+[$status, $otherPage] = testRequest('/?2fa_codes=1', $otherCookie);
+httpExpect($status === 200, 'Wiederherstellungsseite fehlt.');
+testRecoveryCodes($otherPage);
+[$status, $otherPage] = testRequest('/', $otherCookie);
+httpExpect($status === 200 && !str_contains($otherPage, '<h2>Wiederherstellungscodes</h2>'),
+    'Wiederherstellungscodes wurden mehrfach angezeigt.');
+
+[$status, $adminPage] = testRequest('/?konten=1', $cookie);
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'reset_two_factor', 'account_id' => $otherId, 'identity_checked' => '1',
+]);
+httpExpect($status === 303, 'Administrativer Reset fehlgeschlagen.');
+[$status, $otherPage] = testRequest('/', $otherCookie);
+httpExpect($status === 200 && str_contains($otherPage, '<h2>Anmelden</h2>'), 'Reset invalidierte die Sitzung nicht.');
+[$status, $otherPage] = testLogin($otherCookie, $otherName, $otherPassword);
+httpExpect($status === 200 && str_contains($otherPage, 'Zwei-Faktor-Anmeldung einrichten'), 'Reset erzwang keine erneute Einrichtung.');
+
+[$status, $adminPage] = testRequest('/?konten=1', $cookie);
+[$status] = testRequest('/', $cookie, ['csrf' => testCsrf($adminPage), 'action' => 'logout']);
+httpExpect($status === 303, 'Administrator-Abmeldung fehlgeschlagen.');
+$cookie = '';
+[$status, $html] = testLogin($cookie, $username, $password);
+[$status, $html] = testRequest('/', $cookie, ['csrf' => testCsrf($html), 'action' => 'two_factor_verify', 'code' => $recovery[0]]);
+httpExpect($status === 400, 'Verbrauchter Wiederherstellungscode wurde erneut akzeptiert.');
+$keyPath = $copyPath . '/storage/totp.key';
+$savedKeyPath = $copyPath . '/storage/totp.key-test';
+if (file_exists($savedKeyPath) || !rename($keyPath, $savedKeyPath)) {
+    throw new RuntimeException('Testschlüssel konnte nicht vorübergehend entfernt werden.');
+}
+try {
+    [$status, $html] = testRequest('/', $cookie, ['csrf' => testCsrf($html), 'action' => 'two_factor_verify', 'code' => $recovery[1]]);
+    httpExpect($status === 500, 'Fehlender Anwendungsschlüssel wurde nicht erkannt.');
+} finally {
+    if (!rename($savedKeyPath, $keyPath)) {
+        throw new RuntimeException('Testschlüssel konnte nicht wiederhergestellt werden.');
+    }
+}
+[$status] = testRequest('/', $cookie, ['csrf' => testCsrf($html), 'action' => 'two_factor_verify', 'code' => $recovery[1]]);
+httpExpect($status === 303, 'Code wurde trotz fehlgeschlagenem Schlüsselzugriff verbraucht.');
+[$status, $adminAfterRecovery] = testRequest('/', $cookie);
+httpExpect($status === 200, 'Administratorzugriff nach Wiederherstellung fehlt.');
+$tampered = $db->query('SELECT sequence, details FROM audit_events ORDER BY sequence DESC LIMIT 1')->fetch();
+$db->prepare('UPDATE audit_events SET details = ? WHERE sequence = ?')->execute(['{"tampered":true}', $tampered['sequence']]);
+[$status, $integrityError] = testRequest('/?protokoll=1', $cookie);
+httpExpect($status === 503 && str_contains($integrityError, 'Integrität kann nicht bestätigt werden'),
+    'Veränderte Ereigniskette wurde nicht erkannt.');
+[$status] = testRequest('/?stammdaten=status', $cookie, [
+    'csrf' => testCsrf($adminAfterRecovery), 'action' => 'save_inventory_setting', 'kind' => 'status', 'name' => 'Rollback-Status',
+]);
+$query = $db->prepare("SELECT COUNT(*) FROM inventory_settings WHERE kind = 'status' AND name = ?");
+$query->execute(['Rollback-Status']);
+httpExpect($status === 500 && (int) $query->fetchColumn() === 0,
+    'Neue Inventareinstellung wurde trotz Audit-Integritätsfehler gespeichert.');
+[$status] = testRequest('/?etiketten=1', $cookie, [
+    'csrf' => testCsrf($adminAfterRecovery), 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $firstExpansion, 'identity_id' => (string) $labelIdentity,
+]);
+$item->execute([$firstExpansion, $labelIdentity]);
+httpExpect($status === 500 && $item->fetchColumn() === null,
+    'Etiketteneintrag wurde trotz Audit-Integritätsfehler als erledigt gespeichert.');
+[$status] = testRequest('/?raeume=1', $cookie, [
+    'csrf' => testCsrf($adminAfterRecovery), 'action' => 'save_inventory_room', 'code' => 'E99', 'name' => 'Rollback-Raum',
+]);
+httpExpect($status === 500 && (int) $db->query("SELECT COUNT(*) FROM inventory_rooms WHERE code = 'E99'")->fetchColumn() === 0,
+    'Raumanlage wurde trotz Audit-Integritätsfehler gespeichert.');
+[$status] = testRequest('/?raeume=1&edit=' . $roomId, $cookie, [
+    'csrf' => testCsrf($adminAfterRecovery), 'action' => 'save_inventory_room',
+    'room_id' => (string) $roomId, 'code' => 'E01', 'name' => 'Rollback-Raum',
+]);
+$query = $db->prepare('SELECT name FROM inventory_rooms WHERE id = ?');
+$query->execute([$roomId]);
+$nameAfterRollback = $query->fetchColumn();
+$query = $db->prepare('SELECT COUNT(*) FROM inventory_room_aliases WHERE room_id = ? AND name = ?');
+$query->execute([$roomId, 'Neuer Raum']);
+httpExpect($status === 500 && $nameAfterRollback === 'Neuer Raum' && (int) $query->fetchColumn() === 0,
+    'Raumumbenennung oder Alias wurde trotz Audit-Integritätsfehler gespeichert.');
+$blockedNumber = 'TEST-ROLLBACK-' . bin2hex(random_bytes(6));
+[$status] = testRequest('/', $cookie, [
+    'csrf' => testCsrf($adminAfterRecovery), 'action' => 'save_device', 'number_mode' => 'manual',
+    'Inventarnummer' => $blockedNumber,
+]);
+httpExpect($status === 500, 'Geräteanlage trotz Audit-Integritätsfehler nicht abgewiesen.');
+$query = $db->prepare('SELECT COUNT(*) FROM devices WHERE inventory_number = ?');
+$query->execute([$blockedNumber]);
+httpExpect((int) $query->fetchColumn() === 0, 'Geräteanlage trotz Audit-Fehler gespeichert.');
+$query = $db->prepare('SELECT COUNT(*) FROM inventory_number_history WHERE inventory_number = ?');
+$query->execute([$blockedNumber]);
+httpExpect((int) $query->fetchColumn() === 0, 'Nummernhistorie trotz Audit-Fehler gespeichert.');
+$db->prepare('UPDATE audit_events SET details = ? WHERE sequence = ?')->execute([$tampered['details'], $tampered['sequence']]);
+echo "Isolierte HTTP-Tests für Setup, Anmeldung, Profilpflicht und Reset erfolgreich.\n";

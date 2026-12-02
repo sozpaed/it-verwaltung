@@ -36,8 +36,7 @@ $deviceId = null;
 $generatedDevices = [];
 try {
     rejects(fn () => deviceValues([]));
-    saveDevice($db, ['Inventarnummer' => $number], null);
-    $deviceId = (int) $db->lastInsertId();
+    $deviceId = saveDevice($db, ['Inventarnummer' => $number], null);
     $select = $db->prepare('SELECT * FROM devices WHERE id = ?');
     $select->execute([$deviceId]);
     $empty = $select->fetch();

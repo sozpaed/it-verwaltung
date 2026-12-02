@@ -3,6 +3,9 @@
 /storage/
 /backup/
 /planung.md
+/docs/entscheidungen.md
+/docs/rechte-matrix.md
+/docs/datenmodell.md
 *.ps1
 *.sql.gz
 *.sql.gpg
