@@ -118,8 +118,13 @@ CREATE TABLE devices (
     product_name VARCHAR(150) NOT NULL DEFAULT '',
     category VARCHAR(100) NOT NULL,
     inventory_area_id BIGINT UNSIGNED NULL,
+    inventory_room_id BIGINT UNSIGNED NULL,
     inventory_group_id BIGINT UNSIGNED NULL,
     inventory_category_id BIGINT UNSIGNED NULL,
+    inventory_batch CHAR(2) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    inventory_status_id BIGINT UNSIGNED NULL,
+    inventory_condition_id BIGINT UNSIGNED NULL,
+    inventory_location_id BIGINT UNSIGNED NULL,
     model VARCHAR(150) NOT NULL,
     serial_number VARCHAR(150) NOT NULL DEFAULT '',
     manufacturer VARCHAR(150) NOT NULL DEFAULT '',
@@ -136,8 +141,18 @@ CREATE TABLE devices (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     CONSTRAINT fk_devices_area FOREIGN KEY (inventory_area_id) REFERENCES inventory_settings(id),
+    CONSTRAINT fk_devices_room FOREIGN KEY (inventory_room_id) REFERENCES inventory_rooms(id),
     CONSTRAINT fk_devices_group FOREIGN KEY (inventory_group_id) REFERENCES inventory_settings(id),
-    CONSTRAINT fk_devices_category FOREIGN KEY (inventory_category_id) REFERENCES inventory_settings(id)
+    CONSTRAINT fk_devices_category FOREIGN KEY (inventory_category_id) REFERENCES inventory_settings(id),
+    CONSTRAINT fk_devices_status FOREIGN KEY (inventory_status_id) REFERENCES inventory_settings(id),
+    CONSTRAINT fk_devices_condition FOREIGN KEY (inventory_condition_id) REFERENCES inventory_settings(id),
+    CONSTRAINT fk_devices_location FOREIGN KEY (inventory_location_id) REFERENCES inventory_settings(id),
+    CONSTRAINT ck_devices_inventory_location CHECK (
+        inventory_area_id IS NULL OR inventory_room_id IS NULL
+    ),
+    CONSTRAINT ck_devices_inventory_batch CHECK (
+        inventory_batch IS NULL OR inventory_batch REGEXP '^(0[1-9]|[1-9][0-9])$'
+    )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE inventory_identities (

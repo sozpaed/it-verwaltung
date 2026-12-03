@@ -45,8 +45,13 @@ function deviceValues(array $input): array
         'product_name' => field($input, 'Produktname', 150, false),
         'category' => field($input, 'Kategorie', 100, false),
         'inventory_area_id' => settingId($input['inventory_area_id'] ?? null),
+        'inventory_room_id' => settingId($input['inventory_room_id'] ?? null),
         'inventory_group_id' => settingId($input['inventory_group_id'] ?? null),
         'inventory_category_id' => settingId($input['inventory_category_id'] ?? null),
+        'inventory_batch' => field($input, 'inventory_batch', 2, false) ?: null,
+        'inventory_status_id' => settingId($input['inventory_status_id'] ?? null),
+        'inventory_condition_id' => settingId($input['inventory_condition_id'] ?? null),
+        'inventory_location_id' => settingId($input['inventory_location_id'] ?? null),
         'serial_number' => field($input, 'Seriennummer', 150, false),
         'model' => field($input, 'Modell', 150, false),
         'manufacturer' => field($input, 'Hersteller', 150, false),
@@ -66,7 +71,36 @@ function deviceValues(array $input): array
 function saveDevice(PDO $database, array $input, ?int $id): int
 {
     $values = deviceValues($input);
-    if ($id === null) {
+    $plannedFieldsAvailable = inventoryPlannedDeviceFieldsAvailable($database);
+    if (!$plannedFieldsAvailable) {
+        unset(
+            $values['inventory_room_id'], $values['inventory_batch'], $values['inventory_status_id'],
+            $values['inventory_condition_id'], $values['inventory_location_id']
+        );
+    }
+    if ($id === null && $plannedFieldsAvailable) {
+        $sql = 'INSERT INTO devices
+                (inventory_number, designation, product_name, category, inventory_area_id, inventory_room_id,
+                 inventory_group_id, inventory_category_id, inventory_batch, inventory_status_id, inventory_condition_id, inventory_location_id,
+                 serial_number, model, manufacturer, location,
+                 purchase_date, purchase_price, graphics_card, processor, storage_capacity, ram, operating_system, notes, device_condition)
+                VALUES (:inventory_number, :designation, :product_name, :category, :inventory_area_id, :inventory_room_id,
+                        :inventory_group_id, :inventory_category_id, :inventory_batch, :inventory_status_id, :inventory_condition_id, :inventory_location_id,
+                        :serial_number, :model, :manufacturer, :location,
+                        :purchase_date, :purchase_price, :graphics_card, :processor, :storage_capacity, :ram, :operating_system, :notes, :device_condition)';
+    } elseif ($id !== null && $plannedFieldsAvailable) {
+        $sql = 'UPDATE devices SET inventory_number = :inventory_number, designation = :designation, product_name = :product_name,
+                category = :category, serial_number = :serial_number, model = :model, manufacturer = :manufacturer, location = :location,
+                inventory_area_id = :inventory_area_id, inventory_room_id = :inventory_room_id,
+                inventory_group_id = :inventory_group_id, inventory_category_id = :inventory_category_id,
+                inventory_batch = :inventory_batch, inventory_status_id = :inventory_status_id,
+                inventory_condition_id = :inventory_condition_id, inventory_location_id = :inventory_location_id,
+                purchase_date = :purchase_date, purchase_price = :purchase_price, graphics_card = :graphics_card, processor = :processor,
+                storage_capacity = :storage_capacity, ram = :ram, operating_system = :operating_system, notes = :notes,
+                device_condition = :device_condition
+                WHERE id = :id';
+        $values['id'] = $id;
+    } elseif ($id === null) {
         $sql = 'INSERT INTO devices
                 (inventory_number, designation, product_name, category, inventory_area_id, inventory_group_id, inventory_category_id,
                  serial_number, model, manufacturer, location,
@@ -220,6 +254,137 @@ function createDeviceWithPlannedNumber(
         }
         throw $exception;
     }
+}
+
+function createConfiguredDeviceWithPlannedNumber(PDO $database, array $input, int $actorId): array
+{
+    return inventoryNumberingTransaction($database, function () use ($database, $input, $actorId): array {
+        if (!inventoryNumberingLock($database)) {
+            throw new RuntimeException('Die Sperre für Inventarnummern ist nicht eingerichtet.');
+        }
+        $planned = configuredPlannedDeviceInput($database, $input);
+        return createDeviceWithPlannedNumber(
+            $database,
+            $planned['device_input'],
+            $planned['location_kind'],
+            $planned['location_code'],
+            $planned['batch'],
+            $planned['type_code'],
+            $actorId
+        );
+    });
+}
+
+function updateConfiguredDeviceWithPlannedNumber(PDO $database, array $input, int $deviceId, int $actorId): array
+{
+    if ($deviceId <= 0 || $actorId <= 0) {
+        throw new InvalidArgumentException('Ungültige Geräte-ID oder Benutzerkonto.');
+    }
+
+    return auditTransaction($database, function () use ($database, $input, $deviceId): array {
+        if (!inventoryNumberingLock($database) || !inventoryHistoryAvailable($database)
+            || !inventoryPlannedDeviceFieldsAvailable($database) || !inventoryRoomsAvailable($database)) {
+            throw new RuntimeException('Die geplante Gerätebearbeitung benötigt Nummernsperre, Historie und vollständige Stammdaten.');
+        }
+        $query = $database->prepare('SELECT * FROM devices WHERE id = ? FOR UPDATE');
+        $query->execute([$deviceId]);
+        $existing = $query->fetch(PDO::FETCH_ASSOC);
+        if ($existing === false) {
+            throw new InvalidArgumentException('Das Gerät existiert nicht.');
+        }
+        $planned = configuredPlannedDeviceInput($database, $input, $existing);
+        $positionWidth = $database->query(
+            'SELECT position_width FROM inventory_position_state WHERE id = 1 FOR UPDATE'
+        )->fetchColumn();
+        if ($positionWidth === false || (int) $positionWidth < 3 || (int) $positionWidth > 93) {
+            throw new RuntimeException('Die globale Positionsbreite fehlt oder ist ungültig.');
+        }
+        $positionWidth = (int) $positionWidth;
+        $previousNumber = (string) $existing['inventory_number'];
+        $position = null;
+        if (preg_match('/\A([A-Z0-9]{3})(0[1-9]|[1-9][0-9])([A-Z]{2})([0-9]{3,93})\z/', strtoupper($previousNumber), $parts)
+            && trim($parts[4], '0') !== '') {
+            $previousKind = preg_match('/[0-9]/', $parts[1]) ? 'room' : 'area';
+            try {
+                inventoryNumber($previousKind, $parts[1], $parts[2], $parts[3], $parts[4]);
+                $significantPosition = ltrim($parts[4], '0');
+                if (strlen($significantPosition) > $positionWidth) {
+                    throw new RuntimeException('Die Geräteposition überschreitet die globale Positionsbreite.');
+                }
+                $position = str_pad($significantPosition, $positionWidth, '0', STR_PAD_LEFT);
+            } catch (InvalidArgumentException) {
+                $position = null;
+            }
+        }
+
+        $number = $position === null ? null : inventoryNumber(
+            $planned['location_kind'], $planned['location_code'], $planned['batch'], $planned['type_code'], $position
+        );
+        $numberConflict = false;
+        if ($number !== null && strcasecmp($number, $previousNumber) !== 0) {
+            $activeNumber = $database->prepare('SELECT id FROM devices WHERE inventory_number = ? FOR UPDATE');
+            $activeNumber->execute([$number]);
+            $activeDeviceId = $activeNumber->fetchColumn();
+            $history = inventoryHistoryFind($database, $number, true);
+            $numberConflict = ($activeDeviceId !== false && (int) $activeDeviceId !== $deviceId)
+                || $history !== null;
+        }
+        if ($number === null || $numberConflict) {
+            $prefix = $planned['location_code'] . $planned['batch'] . $planned['type_code'];
+            $usedNumbers = [];
+            foreach ([
+                'SELECT inventory_number FROM devices WHERE inventory_number LIKE ? FOR UPDATE',
+                'SELECT inventory_number FROM inventory_number_history WHERE inventory_number LIKE ? FOR UPDATE',
+            ] as $sql) {
+                $usedQuery = $database->prepare($sql);
+                $usedQuery->execute([$prefix . '%']);
+                foreach ($usedQuery->fetchAll(PDO::FETCH_COLUMN) as $usedNumber) {
+                    $usedNumber = strtoupper((string) $usedNumber);
+                    $suffix = substr($usedNumber, strlen($prefix));
+                    if (preg_match('/\A[0-9]{3,93}\z/', $suffix) && trim($suffix, '0') !== '') {
+                        $usedNumbers[] = $usedNumber;
+                    }
+                }
+            }
+            $number = nextInventoryNumber(
+                $planned['location_kind'], $planned['location_code'], $planned['batch'], $planned['type_code'],
+                $positionWidth, array_values(array_unique($usedNumbers))
+            );
+            if ($number === null) {
+                throw new InvalidArgumentException(
+                    'Für Bereich oder Raum, Charge und Typ ist keine freie Position vorhanden. Die Änderung wurde nicht gespeichert.'
+                );
+            }
+        } elseif (strcasecmp($number, $previousNumber) === 0) {
+            $number = $previousNumber;
+        }
+
+        $deviceInput = array_replace($planned['device_input'], ['Inventarnummer' => $number]);
+        saveDevice($database, $deviceInput, $deviceId);
+        $numberChanged = strcasecmp($number, $previousNumber) !== 0;
+        if ($numberChanged) {
+            inventoryHistorySynchronize($database, $deviceId, $previousNumber);
+        }
+        $notice = null;
+        if ($numberChanged) {
+            $notice = $numberConflict
+                ? 'Die bisherige Position war bereits vergeben oder früher verwendet. Das Gerät erhielt die freie Nummer ' . $number . '.'
+                : ($position === null
+                    ? 'Die bisherige Inventarnummer entsprach nicht dem geplanten Format. Das Gerät erhielt die freie Nummer ' . $number . '.'
+                    : 'Die Inventarnummer wurde automatisch angepasst: ' . $number . '.');
+        }
+        return [
+            'id' => $deviceId,
+            'fields' => array_keys(deviceValues($deviceInput)),
+            'number' => $number,
+            'number_changed' => $numberChanged,
+            'notice' => $notice,
+        ];
+    }, fn (array $saved) => auditAppendEvent(
+        $database, $actorId, 'device_updated',
+        ['changed_fields' => $saved['fields'], 'number_reassigned' => $saved['number_changed']],
+        null, 'device', (string) $deviceId
+    ));
 }
 
 function createHandover(PDO $database, int $deviceId, array $input): void

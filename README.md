@@ -31,60 +31,40 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
 - Räume können nach Einrichtung der Raumtabellen separat verwaltet werden.
   Ihre dreistelligen Kürzel enthalten mindestens eine Ziffer und bleiben
   unveränderlich reserviert. Frühere Namen sind suchbar; nicht mehr genutzte
-  Räume werden deaktiviert. Die Zuordnung zu Geräten und die Übernahme
-  vorhandener Standortbezeichnungen sind noch nicht implementiert.
-- Die Inventarnummer entspricht der eindeutigen Bezeichnung aus der
-  Inventarisierung. Beim Anlegen kann sie manuell eingegeben oder automatisch
-  aus dem Kürzel des ausgewählten Bereichs bzw. Raums, optionaler Charge,
-  Typkürzel und laufender Nummer erzeugt werden, zum Beispiel `LNB1PC01` oder
-  `E01PC01`. Bei automatischer Vergabe sind Bereich und Kategorie erforderlich;
-  bei manueller Vergabe bleibt die Inventarnummer das einzige Pflichtfeld.
-  Bereichskürzel bestehen aus 2 bis 12 Buchstaben oder Ziffern, Typkürzel aus
-  zwei Buchstaben und die optionale Charge aus einer positiven Zahl mit
-  höchstens drei Ziffern.
-  Die laufende Nummer wird je Kombination aus Bereich/Raum, Charge und Typ von
-  01 bis 99 vergeben. 00 wird nicht automatisch vergeben. Für Zubehör lässt
-  sich ein vorhandener PC desselben Bereichs bzw. Raums und derselben Charge
-  auswählen; seine Positionsnummer wird übernommen. Ist diese Nummer für den
-  Zubehörtyp schon vergeben, wird das Speichern abgewiesen. Die Inventarnummer
-  bleibt beim Bearbeiten eines Standorts unverändert.
-  Typkürzel: PC (Laptop, Rechner, iMac), TB (iPad/Tablet), BE (Beamer),
-  DK (Dokumentenkamera), MO (Monitor), KB (Tastatur), MA (Maus), TV (Fernseher).
-  iMacs verwenden wie andere PCs das Raumkürzel und werden über ihre Kategorie
-  als iMac erfasst. Bestehende abweichende Nummern können weiterhin manuell
-  erfasst werden. Bisherige Freitextkategorien bleiben bei vorhandenen Geräten
-  erhalten, bis sie ausdrücklich geändert werden. Änderungen an Einstellungen
-  oder Standorten ändern bestehende Inventarnummern nicht.
-- Die geplante neue Nummerierung mit dreistelligem Bereichs- oder Raumkürzel,
-  zweistelliger Charge und mindestens dreistelliger Position wird vorbereitet,
-  ist aber noch nicht an die Geräteverwaltung angeschlossen. Die
-  Nummernhistorie protokolliert nach Einrichtung der Historientabellen
-  Geräteanlagen und Nummernänderungen über die Weboberfläche und verhindert
-  dort die erneute Vergabe früherer Nummern. Automatische Erweiterung, Umzüge
-  und Zubehörzuordnung fehlen. Bis zur
-  vollständigen Integration gelten die obigen Prototypregeln.
-- Eine interne, noch nicht in der Oberfläche nutzbare Erweiterungsvorschau
-  berechnet die neuen Nummern aller Geräte und prüft sie gegen die gesamte
-  Nummernhistorie. Die vorbereitete interne Erweiterung aktualisiert Nummern,
-  Historie, Audit-Protokoll und eine dauerhafte Etiketten-Wiedervorlage
-  gemeinsam in einer Transaktion. Eine automatische Auslösung in der
-  Geräteoberfläche fehlt weiterhin.
-  Ungültige oder uneinheitliche alte Nummern blockieren die Erweiterung.
+  Räume werden deaktiviert. Nach Einrichtung der vorgesehenen Migrationen
+  lassen sich Bereich oder Raum einem Gerät zuordnen. Die Umstellung
+  vorhandener Standort-Freitexte erfolgt weiterhin manuell.
+- Vor Einrichtung der Migration für geplante Gerätefelder gilt die bisherige
+  Prototypnummerierung: Inventarnummern können manuell eingegeben oder aus
+  Bereich, optionaler Charge, Typ und Position erzeugt werden. Der neue
+  Anlage- und Bearbeitungspfad wird erst mit den Status-/Zustands-/
+  Standort- und Raummigrationen sowie
+  `php bin\migrate-inventory-device-fields.php --wartungsmodus-bestaetigt`
+  freigeschaltet.
+- Im geplanten Nummernformat besteht die Inventarnummer aus einem drei Zeichen
+  langen Bereichs- oder Raumkürzel, einer zweistelligen Charge (`01` bis `99`),
+  einem zweibuchstabigen Typkennzeichen und einer mindestens dreistelligen,
+  automatisch vergebenen Position. Die Position wird bei Änderungen an
+  Bereich/Raum, Charge oder Geräteart möglichst beibehalten; wenn die
+  Zielnummer aktuell belegt oder historisch verwendet wurde, wird eine freie
+  Position vergeben. Geräteanlage, Änderung und Nummernhistorie werden
+  transaktional gespeichert; frühere Nummern werden nicht erneut vergeben.
+  Die Oberfläche ermöglicht für geplante Geräte die Zuordnung von Bereich oder
+  Raum, Kategorie, Charge und Pflichtstatus sowie die optionale Zuordnung von
+  Zustand und tatsächlichem Standort. Vorhandene Freitextwerte bleiben erhalten,
+  solange kein Stammdatum ausgewählt wird.
+- Bei der Neuanlage wird ein erschöpfter Positionsblock unter derselben
+  Nummernsperre global erweitert; Gerätenummern, Historie, Audit-Protokoll und
+  Etiketten-Wiedervorlage werden gemeinsam aktualisiert. Ungültige oder
+  uneinheitliche alte Nummern blockieren die Erweiterung.
 - Die Etiketten-Wiedervorlage zeigt Erweiterungsschritte und aktuelle Nummern.
   Angemeldete Konten können Einträge einzeln als erledigt markieren; dies wird
   protokolliert. Einträge gelöschter Geräte bleiben sichtbar, können aber
-  nicht als etikettiert markiert werden. Dies betrifft nur Positionserweiterungen,
-  nicht die später vorgesehenen Etikettenhinweise bei jeder Geräteänderung.
-- Ein interner, noch nicht in der Oberfläche verwendeter Baustein legt Geräte
-  mit dem geplanten Nummernformat an. Er prüft aktuelle und frühere Nummern
-  unter der Nummernsperre und erweitert bei einem erschöpften Block die
-  Positionsbreite zusammen mit Geräteanlage, Historie und Audit. Er ersetzt
-  noch nicht die Prototypvergabe; Geräteart, Bereich oder Raum und Charge
-  müssen vom späteren Aufrufer fachlich geprüft und zugeordnet werden.
-- Status, Zustände und tatsächliche Standorte können nach Einrichtung der
-  erweiterten Inventareinstellungen separat verwaltet werden. Die neuen
-  Einträge sind noch nicht mit Geräten verknüpft; die bisherigen Freitextfelder
-  für Zustand und Standort bleiben unverändert.
+  nicht als etikettiert markiert werden. Das betrifft Positionserweiterungen;
+  Etikettenhinweise bei jeder späteren Geräteänderung sind nicht umgesetzt.
+- Zugeordnetes Zubehör wird derzeit noch nicht als Geräteverknüpfung gespeichert
+  und daher bei Umzügen oder Umnummerierungen nicht mitgeführt. Diese Schritte
+  bleiben aus, bis die separate Zubehörzuordnung umgesetzt ist.
 - Bei vorhandener Sperrtabelle werden Geräteanlagen, Nummernänderungen und
   Nummernhistorie über eine gemeinsame Datenbanksperre serialisiert. Fehlt
   die Tabelle, läuft der bisherige Prototyp mit einem Hinweis weiter; die
@@ -361,6 +341,20 @@ zulässigen Einstellungsarten; sie erstellt keine Einträge und verändert keine
 Gerätezuordnungen. Ohne Migration bleibt die bisherige Geräteverwaltung
 nutzbar. Ein unbekanntes Schema oder eine bereits ausgeführte Migration wird
 abgewiesen; nach einem Fehler den Schemazustand prüfen.
+Für die Zuordnung dieser Stammdaten zu Geräten sowie die geplante automatische
+Inventarnummer nach Bereich oder Raum, Charge und Typ müssen zuerst die
+Status-/Zustands-/Standort- und Raummigrationen eingerichtet sein. Danach
+`php bin\migrate-inventory-device-fields.php --wartungsmodus-bestaetigt`
+ausführen. Bestehende Geräte und Freitextwerte bleiben erhalten; neue
+Zuordnungsfelder bleiben für Altgeräte leer. Erst danach wird die neue
+Geräteanlage mit Pflichtstatus, Charge `01` bis `99` und automatisch
+vergebener Nummer freigeschaltet. Bei der Bearbeitung lassen sich Bereich oder
+Raum, Kategorie, Charge, Pflichtstatus und optionale Zustand-/Standort-Stammdaten
+zuordnen. Änderungen an Bereich oder Raum, Charge oder Typ passen die Nummer
+automatisch an; die Position bleibt möglichst erhalten und Konflikte werden
+durch eine freie Position gelöst und angezeigt. Altgeräte ohne Stammdaten
+müssen zunächst passend zugeordnet werden. Zubehörverknüpfungen und deren
+gekoppelte Umnummerierung sind noch nicht umgesetzt.
 `ITDOKU_2FA_TEST_CONFIG`
 muss auf eine JSON-Datei mit `port` und `password` zeigen. Der Datenbanktest
 benötigt das initialisierte Schema; der HTTP-Test benötigt dagegen eine leere

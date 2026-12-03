@@ -22,6 +22,27 @@ if (number && modes.length) {
     updateNumber();
 }
 
+const area = document.getElementById('device-area');
+const room = document.getElementById('device-room');
+const locationChoices = document.querySelectorAll('input[name="location_kind"]');
+if (area && room && locationChoices.length) {
+    const updateLocationChoice = () => {
+        const selected = document.querySelector('input[name="location_kind"]:checked')?.value;
+        area.disabled = selected !== 'area';
+        area.required = selected === 'area';
+        room.disabled = selected !== 'room';
+        room.required = selected === 'room';
+    };
+    locationChoices.forEach(choice => choice.addEventListener('change', () => {
+        if (choice.checked) {
+            if (choice.value === 'area') room.value = '';
+            if (choice.value === 'room') area.value = '';
+        }
+        updateLocationChoice();
+    }));
+    updateLocationChoice();
+}
+
 document.querySelectorAll('.delete-setting').forEach(form => {
     const dialog = form.querySelector('dialog');
     form.querySelector('.open-delete-dialog').addEventListener('click', () => dialog.showModal());

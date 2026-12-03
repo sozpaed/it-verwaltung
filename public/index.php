@@ -52,6 +52,18 @@ try {
     $db = database();
     $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
     $numberingLockAvailable = inventoryNumberingLockAvailable($db);
+    $plannedDeviceColumnsAvailable = inventoryPlannedDeviceFieldsAvailable($db);
+    $plannedDeviceSettingsAvailable = inventoryAdditionalSettingsAvailable($db);
+    $plannedRoomSchemaAvailable = false;
+    if ($plannedDeviceColumnsAvailable && $plannedDeviceSettingsAvailable) {
+        try {
+            $plannedRoomSchemaAvailable = inventoryRoomsAvailable($db);
+        } catch (RuntimeException) {
+            $plannedRoomSchemaAvailable = false;
+        }
+    }
+    $plannedDeviceFieldsAvailable = $plannedDeviceColumnsAvailable
+        && $plannedDeviceSettingsAvailable && $plannedRoomSchemaAvailable;
 } catch (PDOException|RuntimeException $exception) {
     error_log($exception->getMessage());
     http_response_code(500);
@@ -414,6 +426,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         if ($action === 'save_device') {
             $isNew = $id === null;
+            if ($isNew && $plannedDeviceColumnsAvailable && $plannedDeviceSettingsAvailable) {
+                if (!$plannedDeviceFieldsAvailable) {
+                    throw new RuntimeException('Die Raumverwaltung ist für die geplante Geräteanlage nicht verfügbar.');
+                }
+                $created = createConfiguredDeviceWithPlannedNumber($db, $_POST, (int) $user['id']);
+                redirectTo('/?geraete=1');
+            }
+            if (!$isNew && $plannedDeviceFieldsAvailable) {
+                $updated = updateConfiguredDeviceWithPlannedNumber($db, $_POST, (int) $id, (int) $user['id']);
+                if ($updated['notice'] !== null) {
+                    $_SESSION['inventory_notice'] = $updated['notice'];
+                }
+                redirectTo('/?id=' . $id);
+            }
             $mode = $_POST['number_mode'] ?? 'manual';
             auditTransaction($db, function () use ($db, $id, $mode, $inventoryHistoryAvailable): array {
                 inventoryNumberingLock($db);
@@ -491,6 +517,9 @@ if (($pending !== null && $pending['totp_secret'] === null) || ($user !== null &
 }
 $recoveryCodes = $user !== null && isset($_SESSION['recovery_codes']) ? $_SESSION['recovery_codes'] : [];
 unset($_SESSION['recovery_codes']);
+$inventoryNotice = isset($_SESSION['inventory_notice']) && is_string($_SESSION['inventory_notice'])
+    ? $_SESSION['inventory_notice'] : null;
+unset($_SESSION['inventory_notice']);
 
 $id = null;
 if (array_key_exists('id', $_GET)) {
@@ -558,8 +587,34 @@ if ($user !== null && $canManageInventorySettings && isset($_GET['raeume'])) {
     }
 }
 $settingLists = [];
+$activeRooms = [];
 $settingToEdit = null;
 $additionalSettingsAvailable = true;
+if ($user !== null && $plannedDeviceFieldsAvailable) {
+    try {
+        $activeRooms = array_values(array_filter(
+            inventoryRooms($db, ''),
+            static fn (array $room): bool => (bool) $room['active']
+        ));
+        if ($device !== null && $device['inventory_room_id'] !== null) {
+            $currentRoom = $db->prepare('SELECT * FROM inventory_rooms WHERE id = ?');
+            $currentRoom->execute([(int) $device['inventory_room_id']]);
+            $currentRoom = $currentRoom->fetch(PDO::FETCH_ASSOC);
+            if ($currentRoom !== false && !(bool) $currentRoom['active']) {
+                $activeRooms[] = $currentRoom;
+            }
+        }
+    } catch (PDOException|RuntimeException $exception) {
+        error_log('Geplante Geräteanlage: ' . $exception->getMessage());
+        http_response_code(503);
+        exit('Die geplante Geräteanlage ist nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
+    }
+}
+if ($user !== null && isset($_GET['neu']) && $plannedDeviceColumnsAvailable
+    && $plannedDeviceSettingsAvailable && !$plannedDeviceFieldsAvailable) {
+    http_response_code(503);
+    exit('Die geplante Geräteanlage benötigt eine vollständige Raumverwaltung. Bitte Migration und Serverprotokoll prüfen.');
+}
 if ($user !== null && $settingKind !== null && in_array($settingKind, additionalSettingKinds(), true)) {
     try {
         $additionalSettingsAvailable = inventoryAdditionalSettingsAvailable($db);
@@ -571,6 +626,9 @@ if ($user !== null && $settingKind !== null && in_array($settingKind, additional
 }
 if ($user !== null && ($device || isset($_GET['neu']) || $settingKind !== null)) {
     $kindsToLoad = ['area', 'type', 'group', 'category'];
+    if ($plannedDeviceFieldsAvailable) {
+        array_push($kindsToLoad, 'status', 'condition', 'location');
+    }
     if ($settingKind !== null && in_array($settingKind, additionalSettingKinds(), true) && $additionalSettingsAvailable) {
         $kindsToLoad[] = $settingKind;
     }
@@ -661,14 +719,24 @@ if ($user !== null) {
             }
             $where = ' WHERE (' . implode(' OR ', $conditions) . ')';
         }
+        $plannedJoins = $plannedDeviceFieldsAvailable
+            ? 'COALESCE(area.name, room.name) AS area_name, status.name AS status_name,
+               COALESCE(actual_location.name, d.location) AS location,
+               COALESCE(device_condition.name, d.device_condition) AS device_condition
+               FROM devices d
+               LEFT JOIN inventory_rooms room ON room.id = d.inventory_room_id
+               LEFT JOIN inventory_settings status ON status.id = d.inventory_status_id
+               LEFT JOIN inventory_settings device_condition ON device_condition.id = d.inventory_condition_id
+               LEFT JOIN inventory_settings actual_location ON actual_location.id = d.inventory_location_id'
+            : 'area.name AS area_name, \'\' AS status_name, d.location, d.device_condition
+               FROM devices d';
         $query = $db->prepare(
-            "SELECT d.*, area.name AS area_name, device_group.name AS group_name, device_type.name AS type_name
-             FROM devices d
+            'SELECT d.*, ' . $plannedJoins . '
              LEFT JOIN inventory_settings area ON area.id = d.inventory_area_id
              LEFT JOIN inventory_settings device_group ON device_group.id = d.inventory_group_id
              LEFT JOIN inventory_settings category ON category.id = d.inventory_category_id
-             LEFT JOIN inventory_settings device_type ON device_type.id = category.type_id"
-             . $where . ' ORDER BY d.inventory_number'
+             LEFT JOIN inventory_settings device_type ON device_type.id = category.type_id
+             ' . $where . ' ORDER BY d.inventory_number'
         );
         $query->execute($parameters);
         $devices = $query->fetchAll();
@@ -700,6 +768,7 @@ $csrf = h($_SESSION['csrf']);
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="logout"><button type="submit">Abmelden</button></form></div>
 </details></nav><?php endif ?></header>
 <?php if ($error !== ''): ?><p class="error" role="alert"><?= h($error) ?></p><?php endif ?>
+<?php if ($inventoryNotice !== null): ?><p role="status"><?= h($inventoryNotice) ?></p><?php endif ?>
 <?php if ($user !== null && !$inventoryHistoryAvailable): ?>
 <p class="error">Die Inventarnummernhistorie ist noch nicht eingerichtet. Frühere Inventarnummern sind nicht gegen Wiedervergabe geschützt.</p>
 <?php endif ?>
@@ -941,7 +1010,10 @@ Passwörter, Codes und Schlüssel werden nicht angezeigt.</p>
 <?php endif ?>
 <?php if ($device || isset($_GET['neu'])): ?>
 <h2><?= $device ? 'Gerät bearbeiten' : 'Gerät anlegen' ?></h2>
-<p>Die Inventarnummer entspricht der Bezeichnung aus der Inventarisierung. Weitere Geräteangaben sind optional.
+<p><?= !$device && !$plannedDeviceFieldsAvailable
+        ? 'Die geplante automatische Nummernvergabe ist nach der erforderlichen Migration verfügbar.'
+        : 'Die Inventarnummer wird automatisch nach der Inventarisierung vergeben.' ?>
+Weitere Geräteangaben sind optional.
 Den Kaufpreis inklusive Mehrwertsteuer ohne Währungszeichen mit höchstens zwei Nachkommastellen eingeben.</p>
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_device">
 <input type="hidden" name="id" value="<?= $device ? (int) $device['id'] : '' ?>">
@@ -959,22 +1031,72 @@ foreach ($settingLists['category'] as $category) {
         break;
     }
 }
+$locationKind = $submittedDevice && in_array($_POST['location_kind'] ?? null, ['area', 'room'], true)
+    ? $_POST['location_kind'] : (($device['inventory_room_id'] ?? null) !== null ? 'room' : 'area');
+$selectedPlannedArea = $submittedDevice && is_string($_POST['area_id'] ?? null)
+    ? $_POST['area_id'] : (string) ($device['inventory_area_id'] ?? '');
+$selectedRoom = $submittedDevice && is_string($_POST['room_id'] ?? null)
+    ? $_POST['room_id'] : (string) ($device['inventory_room_id'] ?? '');
+$selectedStatus = $submittedDevice && is_string($_POST['status_id'] ?? null)
+    ? $_POST['status_id'] : (string) ($device['inventory_status_id'] ?? '');
+$selectedCondition = $submittedDevice && is_string($_POST['condition_id'] ?? null)
+    ? $_POST['condition_id'] : (string) ($device['inventory_condition_id'] ?? '');
+$selectedLocation = $submittedDevice && is_string($_POST['location_id'] ?? null)
+    ? $_POST['location_id'] : (string) ($device['inventory_location_id'] ?? '');
+$batchValue = $submittedDevice && is_string($_POST['Charge'] ?? null)
+    ? $_POST['Charge'] : (string) ($device['inventory_batch'] ?? '');
+$plannedAreas = array_filter($settingLists['area'] ?? [], static fn (array $area): bool =>
+    is_string($area['code']) && preg_match('/\A[A-Z]{3}\z/', $area['code']) === 1);
 ?>
+<?php if ($plannedDeviceFieldsAvailable): ?>
+<?php if ($device): ?><p>Aktuelle Inventarnummer: <code><?= h($device['inventory_number']) ?></code></p><?php endif ?>
+<fieldset><legend>Bereich oder Raum</legend>
+<label><input type="radio" name="location_kind" value="area" <?= $locationKind === 'area' ? 'checked' : '' ?>> Bereich</label>
+<label><input type="radio" name="location_kind" value="room" <?= $locationKind === 'room' ? 'checked' : '' ?>> Raum</label>
+<label>Bereich <select name="area_id" id="device-area"><option value="">Bitte auswählen</option>
+<?php foreach ($plannedAreas as $area): ?><option value="<?= (int) $area['id'] ?>" <?= $selectedPlannedArea === (string) $area['id'] ? 'selected' : '' ?>><?= h($area['name'] . ' (' . $area['code'] . ')') ?></option><?php endforeach ?>
+</select></label>
+<label>Raum <select name="room_id" id="device-room"><option value="">Bitte auswählen</option>
+<?php foreach ($activeRooms as $room): ?><option value="<?= (int) $room['id'] ?>" <?= $selectedRoom === (string) $room['id'] ? 'selected' : '' ?>><?= h($room['name'] . ' (' . $room['code'] . ')' . (!(bool) $room['active'] ? ' – deaktiviert' : '')) ?></option><?php endforeach ?>
+</select></label>
+<p>Bereich und Raum sind alternativ. Bei einem Wechsel passt die Anwendung die Inventarnummer automatisch an.</p>
+</fieldset>
+<fieldset><legend>Inventarnummer</legend>
+<p><?= $device
+        ? 'Charge oder Kategorie können geändert werden; die Position bleibt möglichst erhalten. Bei einem Konflikt wird eine freie Position vergeben.'
+        : 'Die Nummer wird automatisch aus Bereich oder Raum, Charge, Typ und der nächsten freien Position gebildet.' ?></p>
+<label>Charge (01–99) <input name="Charge" inputmode="numeric" pattern="0[1-9]|[1-9][0-9]" maxlength="2"
+    value="<?= h($batchValue) ?>" required></label></fieldset>
+<?php elseif ($device): ?>
 <label>Bereich <select name="area_id"><option value="">Bitte auswählen</option>
 <?php foreach ($settingLists['area'] as $area): ?><option value="<?= (int) $area['id'] ?>" <?= $selectedArea === (string) $area['id'] ? 'selected' : '' ?>><?= h($area['name'] . ' (' . $area['code'] . ')') ?></option><?php endforeach ?>
 </select></label>
+<?php else: ?>
+<fieldset><legend>Bereich oder Raum</legend>
+<label><input type="radio" name="location_kind" value="area" <?= $locationKind === 'area' ? 'checked' : '' ?>> Bereich</label>
+<label><input type="radio" name="location_kind" value="room" <?= $locationKind === 'room' ? 'checked' : '' ?>> Raum</label>
+<label>Bereich <select name="area_id" id="device-area"><option value="">Bitte auswählen</option>
+<?php foreach ($plannedAreas as $area): ?><option value="<?= (int) $area['id'] ?>" <?= $selectedPlannedArea === (string) $area['id'] ? 'selected' : '' ?>><?= h($area['name'] . ' (' . $area['code'] . ')') ?></option><?php endforeach ?>
+</select></label>
+<label>Raum <select name="room_id" id="device-room"><option value="">Bitte auswählen</option>
+<?php foreach ($activeRooms as $room): ?><option value="<?= (int) $room['id'] ?>" <?= $selectedRoom === (string) $room['id'] ? 'selected' : '' ?>><?= h($room['name'] . ' (' . $room['code'] . ')') ?></option><?php endforeach ?>
+</select></label>
+<p>Durch Wechsel der Auswahl kann Bereich oder Raum geändert werden. Die jeweils andere Auswahl wird geleert und deaktiviert.</p>
+</fieldset>
+<?php endif ?>
 <label>Typ <select id="device-type" disabled><option value="">Wird durch die Kategorie bestimmt</option>
 <?php foreach ($settingLists['type'] as $type): ?><option value="<?= (int) $type['id'] ?>" <?= $selectedType === (string) $type['id'] ? 'selected' : '' ?>><?= h($type['name'] . ' (' . $type['code'] . ')') ?></option><?php endforeach ?>
 </select></label>
 <label>Gruppe <select name="group_id"><option value="">Keine Gruppe</option>
 <?php foreach ($settingLists['group'] as $group): ?><option value="<?= (int) $group['id'] ?>" <?= $selectedGroup === (string) $group['id'] ? 'selected' : '' ?>><?= h($group['name']) ?></option><?php endforeach ?>
 </select></label>
-<label>Kategorie <select name="category_id" id="device-category"><option value="">Keine Kategorie</option>
-<?php if ($legacyCategory): ?><option value="legacy" <?= $selectedCategory === 'legacy' ? 'selected' : '' ?>><?= h($device['category'] . ' (bisheriger Wert)') ?></option><?php endif ?>
+<label>Kategorie <select name="category_id" id="device-category"
+    <?= $plannedDeviceFieldsAvailable ? 'required' : '' ?>><option value="">Bitte auswählen</option>
+<?php if ($legacyCategory && !$plannedDeviceFieldsAvailable): ?><option value="legacy" <?= $selectedCategory === 'legacy' ? 'selected' : '' ?>><?= h($device['category'] . ' (bisheriger Wert)') ?></option><?php endif ?>
 <?php foreach ($settingLists['category'] as $category): ?><option value="<?= (int) $category['id'] ?>" data-type-id="<?= (int) $category['type_id'] ?>" <?= $selectedCategory === (string) $category['id'] ? 'selected' : '' ?>><?= h($category['name']) ?></option><?php endforeach ?>
 </select></label>
 <?php
-if (!$device):
+if (!$device && !$plannedDeviceFieldsAvailable):
     $mode = $submittedDevice && is_string($_POST['number_mode'] ?? null) ? $_POST['number_mode'] : 'automatic';
 ?>
 <fieldset><legend>Inventarnummer vergeben</legend>
@@ -993,13 +1115,13 @@ Das Feld „Inventarnummer“ wird nur bei manueller Vergabe berücksichtigt.</p
 <option value="<?= h($workplace) ?>"></option><?php endforeach ?></datalist>
 <?php endif;
 $deviceFields = [
-    'Inventarnummer' => ['inventory_number', 100, 'text'],
+    ...(!$plannedDeviceFieldsAvailable ? ['Inventarnummer' => ['inventory_number', 100, 'text']] : []),
     'Bezeichnung' => ['designation', 150, 'text'],
     'Produktname' => ['product_name', 150, 'text'],
     'Seriennummer' => ['serial_number', 150, 'text'],
     'Modell' => ['model', 150, 'text'],
     'Hersteller' => ['manufacturer', 150, 'text'],
-    'Standort' => ['location', 150, 'text'],
+    ...(!$plannedDeviceFieldsAvailable ? ['Standort' => ['location', 150, 'text']] : []),
     'Kaufdatum' => ['purchase_date', 10, 'date'],
     'Kaufpreis' => ['purchase_price', 13, 'price'],
     'Grafikkarte' => ['graphics_card', 150, 'text'],
@@ -1008,7 +1130,7 @@ $deviceFields = [
     'RAM' => ['ram', 150, 'text'],
     'OS' => ['operating_system', 150, 'text'],
     'Bemerkung' => ['notes', 2000, 'textarea'],
-    'Zustand' => ['device_condition', 100, 'text'],
+    ...(!$plannedDeviceFieldsAvailable ? ['Zustand' => ['device_condition', 100, 'text']] : []),
 ];
 foreach ($deviceFields as $label => [$key, $maximum, $type]):
     $fromPost = $submittedDevice && is_string($_POST[$label] ?? null);
@@ -1027,11 +1149,28 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
     <?= $key === 'inventory_number' && $device ? 'required' : '' ?>>
 <?php endif ?></label>
 <?php endforeach ?>
+<?php if ($plannedDeviceFieldsAvailable):
+    foreach ([
+        'Status' => ['status_id', $settingLists['status'], $selectedStatus, true],
+        'Zustand' => ['condition_id', $settingLists['condition'], $selectedCondition, false],
+        'Tatsächlicher Standort' => ['location_id', $settingLists['location'], $selectedLocation, false],
+    ] as $label => [$name, $options, $selected, $required]): ?>
+<label><?= h($label) ?><select name="<?= h($name) ?>" <?= $required ? 'required' : '' ?>>
+<option value=""><?= $required ? 'Bitte auswählen' : 'Keine Angabe' ?></option>
+<?php foreach ($options as $option): ?><option value="<?= (int) $option['id'] ?>" <?= $selected === (string) $option['id'] ? 'selected' : '' ?>><?= h($option['name']) ?></option><?php endforeach ?>
+</select></label>
+<?php endforeach; endif ?>
+<?php if ($device && $plannedDeviceFieldsAvailable
+    && (($device['inventory_condition_id'] === null && $device['device_condition'] !== '')
+        || ($device['inventory_location_id'] === null && $device['location'] !== ''))): ?>
+<p>Bisherige Freitextangaben zu Zustand oder Standort bleiben erhalten, solange kein entsprechendes Stammdatum ausgewählt wird.</p>
+<?php endif ?>
 <button>Speichern</button></form>
 <?php endif ?>
 <?php if ($showInventory): ?>
 <?php $overviewFields = [
-    'Bereich' => 'area_name', 'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
+    'Bereich / Raum' => 'area_name', 'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
+    'Status' => 'status_name',
     'Zusätzliche Bezeichnung' => 'designation', 'Produktname' => 'product_name',
     'Seriennummer' => 'serial_number', 'Modell' => 'model', 'Hersteller' => 'manufacturer', 'Standort' => 'location',
     'Kaufdatum' => 'purchase_date', 'Kaufpreis' => 'purchase_price', 'Grafikkarte' => 'graphics_card',

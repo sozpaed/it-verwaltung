@@ -51,6 +51,8 @@ function expectPlannedCreateFailure(callable $action, string $class, string $mes
 }
 
 $createdIds = [];
+$settingIds = [];
+$testRoomId = null;
 try {
     expectPlannedCreateFailure(
         fn () => createDeviceWithPlannedNumber($db, [], 'area', 'LNB', '00', 'PC', 1),
@@ -133,6 +135,133 @@ try {
     expectPlannedCreate($stale['number'] === 'E0199MO002', 'Anlage verwendete einen veralteten Datenstand.');
     $other->commit();
     expectPlannedCreate(count(auditEvents($db)) === 2, 'Audit-Protokoll nach paralleler Anlage ist unvollständig.');
+
+    $areaCode = 'A' . chr(random_int(65, 90)) . chr(random_int(65, 90));
+    $settingName = 'Planned test ' . bin2hex(random_bytes(6));
+    $db->prepare("INSERT INTO inventory_settings (kind, name, code) VALUES ('area', ?, ?)")
+        ->execute([$settingName . ' area', $areaCode]);
+    $areaId = (int) $db->lastInsertId();
+    $settingIds[] = $areaId;
+    $db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('status', ?)")
+        ->execute([$settingName . ' status']);
+    $statusId = (int) $db->lastInsertId();
+    $settingIds[] = $statusId;
+    $db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('condition', ?)")
+        ->execute([$settingName . ' condition']);
+    $conditionId = (int) $db->lastInsertId();
+    $settingIds[] = $conditionId;
+    $db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('location', ?)")
+        ->execute([$settingName . ' location']);
+    $locationId = (int) $db->lastInsertId();
+    $settingIds[] = $locationId;
+    $db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('status', ?)")
+        ->execute([$settingName . ' updated status']);
+    $updatedStatusId = (int) $db->lastInsertId();
+    $settingIds[] = $updatedStatusId;
+    $db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('condition', ?)")
+        ->execute([$settingName . ' updated condition']);
+    $updatedConditionId = (int) $db->lastInsertId();
+    $settingIds[] = $updatedConditionId;
+    $db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('location', ?)")
+        ->execute([$settingName . ' updated location']);
+    $updatedLocationId = (int) $db->lastInsertId();
+    $settingIds[] = $updatedLocationId;
+    $categoryId = (int) $db->query(
+        "SELECT id FROM inventory_settings WHERE kind = 'category' AND name = 'iMac'"
+    )->fetchColumn();
+    $areaInput = [
+        'location_kind' => 'area', 'area_id' => (string) $areaId, 'room_id' => '',
+        'category_id' => (string) $categoryId, 'status_id' => (string) $statusId,
+        'condition_id' => (string) $conditionId, 'location_id' => (string) $locationId,
+        'Charge' => '02', 'Produktname' => 'Planned test device',
+    ];
+    $plannedArea = createConfiguredDeviceWithPlannedNumber($db, $areaInput, 1);
+    $createdIds[] = $plannedArea['id'];
+    $stored = $db->prepare(
+        'SELECT inventory_number, inventory_area_id, inventory_room_id, inventory_batch,
+                inventory_status_id, inventory_condition_id, inventory_location_id, location, device_condition
+         FROM devices WHERE id = ?'
+    );
+    $stored->execute([$plannedArea['id']]);
+    $savedArea = $stored->fetch();
+    expectPlannedCreate($plannedArea['number'] === $areaCode . '02PC001'
+        && (int) $savedArea['inventory_area_id'] === $areaId && $savedArea['inventory_room_id'] === null
+        && $savedArea['inventory_batch'] === '02' && (int) $savedArea['inventory_status_id'] === $statusId
+        && (int) $savedArea['inventory_condition_id'] === $conditionId
+        && (int) $savedArea['inventory_location_id'] === $locationId
+        && $savedArea['location'] === $settingName . ' location'
+        && $savedArea['device_condition'] === $settingName . ' condition',
+        'Geplante Bereichsanlage speicherte Nummer oder Stammdaten nicht korrekt.');
+
+    $roomCode = 'E' . random_int(0, 9) . chr(random_int(65, 90));
+    $db->prepare('INSERT INTO inventory_rooms (code, name) VALUES (?, ?)')
+        ->execute([$roomCode, $settingName . ' room']);
+    $testRoomId = (int) $db->lastInsertId();
+    $roomInput = array_replace($areaInput, [
+        'location_kind' => 'room', 'area_id' => '', 'room_id' => (string) $testRoomId,
+        'condition_id' => '', 'location_id' => '',
+    ]);
+    $plannedRoom = createConfiguredDeviceWithPlannedNumber($db, $roomInput, 1);
+    $createdIds[] = $plannedRoom['id'];
+    $stored->execute([$plannedRoom['id']]);
+    $savedRoom = $stored->fetch();
+    expectPlannedCreate($plannedRoom['number'] === $roomCode . '02PC001'
+        && $savedRoom['inventory_area_id'] === null && (int) $savedRoom['inventory_room_id'] === $testRoomId
+        && $savedRoom['inventory_batch'] === '02' && (int) $savedRoom['inventory_status_id'] === $statusId
+        && $savedRoom['inventory_condition_id'] === null && $savedRoom['inventory_location_id'] === null,
+        'Geplante Raumanlage speicherte Nummer oder optionale Stammdaten nicht korrekt.');
+    $updated = updateConfiguredDeviceWithPlannedNumber($db, [
+        'location_kind' => 'room', 'area_id' => '', 'room_id' => (string) $testRoomId,
+        'category_id' => (string) $categoryId, 'group_id' => '', 'status_id' => (string) $updatedStatusId,
+        'condition_id' => (string) $updatedConditionId, 'location_id' => (string) $updatedLocationId,
+        'Charge' => '02', 'Produktname' => 'Updated planned test device',
+        'Inventarnummer' => 'MANUAL-NUMBER-MUST-BE-IGNORED',
+    ], (int) $plannedArea['id'], 1);
+    $stored->execute([$plannedArea['id']]);
+    $savedUpdate = $stored->fetch();
+    $oldHistory = inventoryHistoryFind($db, $plannedArea['number']);
+    $newHistory = inventoryHistoryFind($db, $updated['number']);
+    expectPlannedCreate($updated['number'] === $roomCode . '02PC002' && $updated['number_changed']
+        && str_contains((string) $updated['notice'], 'bereits vergeben')
+        && $savedUpdate['inventory_number'] === $updated['number']
+        && (int) $savedUpdate['inventory_room_id'] === $testRoomId && $savedUpdate['inventory_area_id'] === null
+        && (int) $savedUpdate['inventory_status_id'] === $updatedStatusId
+        && (int) $savedUpdate['inventory_condition_id'] === $updatedConditionId
+        && (int) $savedUpdate['inventory_location_id'] === $updatedLocationId
+        && $savedUpdate['device_condition'] === $settingName . ' updated condition'
+        && $savedUpdate['location'] === $settingName . ' updated location'
+        && $oldHistory['retired_at'] !== null && $newHistory['retired_at'] === null
+        && (int) $newHistory['device_id'] === (int) $plannedArea['id'],
+        'Gerätebearbeitung vergab keine konfliktfreie Nummer oder speicherte Stammdaten und Historie nicht gemeinsam.');
+    $auditCountBeforeInvalidUpdate = count(auditEvents($db));
+    expectPlannedCreateFailure(
+        fn () => updateConfiguredDeviceWithPlannedNumber(
+            $db, array_replace($roomInput, ['status_id' => '']), (int) $plannedArea['id'], 1
+        ),
+        InvalidArgumentException::class, ''
+    );
+    expectPlannedCreate(inventoryHistoryFind($db, $updated['number'])['retired_at'] === null
+        && count(auditEvents($db)) === $auditCountBeforeInvalidUpdate,
+        'Eine ungültige Gerätebearbeitung änderte Nummernhistorie oder Audit-Protokoll.');
+    $preservedPosition = updateConfiguredDeviceWithPlannedNumber(
+        $db, array_replace($areaInput, ['Charge' => '03']), (int) $plannedRoom['id'], 1
+    );
+    expectPlannedCreate($preservedPosition['number'] === $areaCode . '03PC001'
+        && $preservedPosition['number_changed']
+        && inventoryHistoryFind($db, $plannedRoom['number'])['retired_at'] !== null,
+        'Eine freie Zielposition wurde bei Änderung der Charge nicht erhalten.');
+    foreach ([
+        array_replace($areaInput, ['status_id' => '']),
+        array_replace($areaInput, ['room_id' => (string) $testRoomId]),
+        array_replace($areaInput, ['Charge' => '00']),
+        array_replace($areaInput, ['Charge' => '1']),
+        array_replace($areaInput, ['Charge' => '100']),
+    ] as $invalidInput) {
+        expectPlannedCreateFailure(
+            fn () => createConfiguredDeviceWithPlannedNumber($db, $invalidInput, 1),
+            InvalidArgumentException::class, ''
+        );
+    }
     echo "Geplante Geräteanlage, Blockerweiterung und Rollback erfolgreich getestet.\n";
 } finally {
     if ($other->inTransaction()) {
@@ -150,6 +279,12 @@ try {
             $db->prepare('DELETE FROM inventory_identities WHERE id = ?')->execute([$createdIdentity]);
         }
         $db->prepare('DELETE FROM devices WHERE id = ?')->execute([$createdId]);
+    }
+    if ($testRoomId !== null) {
+        $db->prepare('DELETE FROM inventory_rooms WHERE id = ?')->execute([$testRoomId]);
+    }
+    foreach ($settingIds as $settingId) {
+        $db->prepare('DELETE FROM inventory_settings WHERE id = ?')->execute([$settingId]);
     }
     $db->exec('DELETE FROM audit_events');
     $db->prepare('UPDATE audit_log_state SET last_sequence = 0, last_hash = ? WHERE id = 1')->execute([AUDIT_ZERO_HASH]);

@@ -326,10 +326,10 @@ try {
         'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'manual',
         'Inventarnummer' => $fallbackNumber,
     ]);
-    httpExpect($status === 303, 'Geräteanlage ohne Sperrtabelle wurde unerwartet unterbrochen.');
-    $query = $db->prepare('SELECT COUNT(*) FROM inventory_number_history WHERE inventory_number = ?');
+    httpExpect($status === 500, 'Geplante Geräteanlage ohne Nummernsperre wurde nicht abgewiesen.');
+    $query = $db->prepare('SELECT COUNT(*) FROM devices WHERE inventory_number = ?');
     $query->execute([$fallbackNumber]);
-    httpExpect((int) $query->fetchColumn() === 1, 'Historie ohne Sperrtabelle wurde nicht gespeichert.');
+    httpExpect((int) $query->fetchColumn() === 0, 'Gerät wurde ohne Nummernsperre angelegt.');
 } finally {
     $db->exec('RENAME TABLE test_hidden_numbering_lock TO inventory_numbering_lock');
 }
@@ -412,22 +412,55 @@ httpExpect($status === 400, 'Kürzel eines deaktivierten Raums wurde erneut verg
 ]);
 httpExpect($status === 303, 'Der ursprüngliche Raum konnte nicht wieder aktiviert werden.');
 
-$oldNumber = 'TEST-OLD-' . bin2hex(random_bytes(6));
-$newNumber = 'TEST-NEW-' . bin2hex(random_bytes(6));
+[$status, $plannedForm] = testRequest('/?neu=1', $cookie);
+httpExpect($status === 200 && str_contains($plannedForm, 'name="location_kind" value="area"')
+    && str_contains($plannedForm, 'name="location_kind" value="room"')
+    && str_contains($plannedForm, 'name="status_id" required')
+    && str_contains($plannedForm, 'name="Charge"') && !str_contains($plannedForm, 'name="Inventarnummer"'),
+    'Die geplante Geräteanlage zeigt nicht die Pflichtauswahlen oder erlaubt manuelle Nummern.');
+
+$areaCode = 'Z' . chr(random_int(65, 90)) . chr(random_int(65, 90));
+$db->prepare("INSERT INTO inventory_settings (kind, name, code) VALUES ('area', ?, ?)")
+    ->execute(['Testbereich ' . $areaCode, $areaCode]);
+$areaId = (int) $db->lastInsertId();
+$statusName = 'Teststatus ' . bin2hex(random_bytes(6));
+$db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('status', ?)")
+    ->execute([$statusName]);
+$statusId = (int) $db->lastInsertId();
+$categoryId = (int) $db->query("SELECT id FROM inventory_settings WHERE kind = 'category' AND name = 'iMac'")->fetchColumn();
+$autoForm = [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'location_kind' => 'area',
+    'area_id' => (string) $areaId, 'room_id' => '', 'category_id' => (string) $categoryId,
+    'status_id' => (string) $statusId, 'Charge' => '01',
+];
+$positionWidth = (int) $db->query('SELECT position_width FROM inventory_position_state WHERE id = 1')->fetchColumn();
+$autoNumber = $areaCode . '01PC' . str_pad('1', $positionWidth, '0', STR_PAD_LEFT);
+$secondAutoNumber = $areaCode . '01PC' . str_pad('2', $positionWidth, '0', STR_PAD_LEFT);
+$thirdAutoNumber = $areaCode . '01PC' . str_pad('3', $positionWidth, '0', STR_PAD_LEFT);
+$fourthAutoNumber = $areaCode . '01PC' . str_pad('4', $positionWidth, '0', STR_PAD_LEFT);
+$oldNumber = $autoNumber;
+$newNumber = $areaCode . '02PC' . str_pad('1', $positionWidth, '0', STR_PAD_LEFT);
+$forgedNumber = 'TEST-MANUAL-' . bin2hex(random_bytes(6));
 [$status] = testRequest('/', $cookie, [
     'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'manual',
-    'Inventarnummer' => $oldNumber,
+    'Inventarnummer' => 'MANUELL-DARF-NICHT-ANGELEGT-WERDEN',
 ]);
-httpExpect($status === 303, 'Gerät mit manueller Inventarnummer konnte nicht angelegt werden.');
+httpExpect($status === 400, 'Manuelle Inventarnummer ohne geplante Zuordnung wurde angenommen.');
+[$status] = testRequest('/', $cookie, $autoForm);
+httpExpect($status === 303, 'Geplante automatische Inventarnummer konnte nicht gespeichert werden.');
 $query = $db->prepare('SELECT id FROM devices WHERE inventory_number = ?');
 $query->execute([$oldNumber]);
 $historyDeviceId = (int) $query->fetchColumn();
-[$status] = testRequest('/', $cookie, [
-    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'id' => (string) $historyDeviceId,
-    'Inventarnummer' => $newNumber, 'Seriennummer' => 'serial_%!-unique',
-    'Produktname' => 'Testprodukt-Suche', 'Modell' => 'Testmodell-Suche',
-]);
-httpExpect($status === 303, 'Inventarnummer konnte nicht geändert werden.');
+[$status, $editPage] = testRequest('/?id=' . $historyDeviceId, $cookie);
+httpExpect($status === 200 && str_contains($editPage, 'Aktuelle Inventarnummer:')
+    && str_contains($editPage, 'name="Charge"') && str_contains($editPage, 'name="status_id" required')
+    && !str_contains($editPage, 'name="Inventarnummer"'),
+    'Die Bearbeitung zeigt keine geplanten Stammdaten oder erlaubt manuelle Inventarnummern.');
+[$status] = testRequest('/', $cookie, array_replace($autoForm, [
+    'id' => (string) $historyDeviceId, 'Charge' => '02', 'Inventarnummer' => $forgedNumber,
+    'Seriennummer' => 'serial_%!-unique', 'Produktname' => 'Testprodukt-Suche', 'Modell' => 'Testmodell-Suche',
+]));
+httpExpect($status === 303, 'Gerät mit geänderter Charge konnte nicht gespeichert werden.');
 $query = $db->prepare(
     'SELECT d.inventory_number, h.retired_at FROM inventory_number_history h
      JOIN inventory_identities i ON i.id = h.identity_id JOIN devices d ON d.id = i.device_id
@@ -436,56 +469,36 @@ $query = $db->prepare(
 $query->execute([$oldNumber]);
 $previous = $query->fetch();
 httpExpect($previous !== false && $previous['inventory_number'] === $newNumber && $previous['retired_at'] !== null,
-    'Frühere Inventarnummer wurde nicht dem Gerät zugeordnet.');
-[$status] = testRequest('/', $cookie, [
-    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'manual',
-    'Inventarnummer' => $oldNumber,
-]);
-httpExpect($status === 400, 'Eine frühere Inventarnummer wurde erneut vergeben.');
+    'Die alte Inventarnummer wurde bei der automatischen Anpassung nicht historisiert.');
+[$status, $updatedPage] = testRequest('/?id=' . $historyDeviceId, $cookie);
+httpExpect($status === 200 && str_contains($updatedPage, $newNumber)
+    && str_contains($updatedPage, 'Inventarnummer wurde automatisch angepasst'),
+    'Die automatische Nummernänderung wurde nicht angezeigt oder der manipulierte Wert wurde übernommen.');
+[$status] = testRequest('/', $cookie, array_replace($autoForm, ['Inventarnummer' => $oldNumber]));
+httpExpect($status === 303, 'Ein Formularwert durfte die automatische Inventarnummer überschreiben.');
 $query = $db->prepare('SELECT COUNT(*) FROM devices WHERE inventory_number = ?');
 $query->execute([$oldNumber]);
-httpExpect((int) $query->fetchColumn() === 0, 'Abgewiesenes Gerät wurde trotzdem angelegt.');
-
-$areaCode = 'Z' . strtoupper(bin2hex(random_bytes(3)));
-$db->prepare("INSERT INTO inventory_settings (kind, name, code) VALUES ('area', ?, ?)")
-    ->execute(['Testbereich ' . $areaCode, $areaCode]);
-$areaId = (int) $db->lastInsertId();
-$categoryId = (int) $db->query("SELECT id FROM inventory_settings WHERE kind = 'category' AND name = 'iMac'")->fetchColumn();
-$autoForm = [
-    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'number_mode' => 'automatic',
-    'area_id' => (string) $areaId, 'category_id' => (string) $categoryId, 'Charge' => '1',
-];
+httpExpect((int) $query->fetchColumn() === 0, 'Eine frühere Inventarnummer wurde erneut vergeben.');
+$query = $db->prepare('SELECT COUNT(*) FROM devices WHERE inventory_number = ?');
+$query->execute([$secondAutoNumber]);
+httpExpect((int) $query->fetchColumn() === 1, 'Die automatische Vergabe übersprang die frühere Nummer nicht.');
 [$status] = testRequest('/', $cookie, $autoForm);
-httpExpect($status === 303, 'Automatische Inventarnummer konnte nicht gespeichert werden.');
-$autoNumber = $areaCode . '1PC01';
-$query->execute([$autoNumber]);
-httpExpect((int) $query->fetchColumn() === 1, 'Automatische Inventarnummer fehlt.');
-$query = $db->prepare('SELECT id FROM devices WHERE inventory_number = ?');
-$query->execute([$autoNumber]);
-$autoId = (int) $query->fetchColumn();
-[$status] = testRequest('/', $cookie, [
-    'csrf' => testCsrf($adminPage), 'action' => 'save_device', 'id' => (string) $autoId,
-    'area_id' => (string) $areaId, 'category_id' => (string) $categoryId,
-    'Inventarnummer' => 'TEST-AUTO-NEW-' . bin2hex(random_bytes(6)),
-]);
-httpExpect($status === 303, 'Automatisch nummeriertes Gerät konnte nicht geändert werden.');
-[$status] = testRequest('/', $cookie, $autoForm);
-httpExpect($status === 303, 'Historische Nummer verhinderte eine neue automatische Vergabe.');
-$query->execute([$areaCode . '1PC02']);
+httpExpect($status === 303, 'Ein weiteres Gerät konnte nicht automatisch nummeriert werden.');
+$query->execute([$thirdAutoNumber]);
 httpExpect($query->fetchColumn() !== false, 'Automatische Vergabe übersprang die historische Nummer nicht.');
 
 $db->prepare('UPDATE devices SET serial_number = ? WHERE inventory_number = ?')
-    ->execute(['serialXXother', $areaCode . '1PC02']);
+    ->execute(['serialXXother', $thirdAutoNumber]);
 [$status, $allDevices] = testRequest('/?geraete=1', $cookie);
 httpExpect($status === 200 && str_contains($allDevices, $newNumber)
-    && str_contains($allDevices, $areaCode . '1PC02'), 'Leere Suche zeigt nicht alle Geräte.');
-[$status, $sharedPrefix] = testRequest('/?geraete=1&suche=TEST-', $cookie);
+    && str_contains($allDevices, $thirdAutoNumber), 'Leere Suche zeigt nicht alle Geräte.');
+[$status, $sharedPrefix] = testRequest('/?geraete=1&suche=' . rawurlencode($oldNumber), $cookie);
 httpExpect($status === 200 && substr_count($sharedPrefix, 'href="/?id=' . $historyDeviceId . '"') === 1,
     'Mehrere passende Inventarnummern erzeugten doppelte Geräte.');
 foreach ([$oldNumber, $newNumber, 'serial_%', 'serial_%!', 'Testprodukt-Suche', 'Testmodell-Suche'] as $term) {
     [$status, $searchPage] = testRequest('/?geraete=1&suche=' . rawurlencode($term), $cookie);
     httpExpect($status === 200 && str_contains($searchPage, $newNumber)
-        && !str_contains($searchPage, $areaCode . '1PC02'), 'Inventarsuche lieferte nicht das erwartete Gerät.');
+        && !str_contains($searchPage, $thirdAutoNumber), 'Inventarsuche lieferte nicht das erwartete Gerät.');
 }
 [$status, $searchPage] = testRequest('/?geraete=1&suche=' . rawurlencode('serial_X'), $cookie);
 httpExpect($status === 200 && !str_contains($searchPage, $newNumber)
@@ -694,12 +707,9 @@ $query = $db->prepare('SELECT COUNT(*) FROM inventory_room_aliases WHERE room_id
 $query->execute([$roomId, 'Neuer Raum']);
 httpExpect($status === 500 && $nameAfterRollback === 'Neuer Raum' && (int) $query->fetchColumn() === 0,
     'Raumumbenennung oder Alias wurde trotz Audit-Integritätsfehler gespeichert.');
-$blockedNumber = 'TEST-ROLLBACK-' . bin2hex(random_bytes(6));
-[$status] = testRequest('/', $cookie, [
-    'csrf' => testCsrf($adminAfterRecovery), 'action' => 'save_device', 'number_mode' => 'manual',
-    'Inventarnummer' => $blockedNumber,
-]);
+[$status] = testRequest('/', $cookie, array_replace($autoForm, ['csrf' => testCsrf($adminAfterRecovery)]));
 httpExpect($status === 500, 'Geräteanlage trotz Audit-Integritätsfehler nicht abgewiesen.');
+$blockedNumber = $fourthAutoNumber;
 $query = $db->prepare('SELECT COUNT(*) FROM devices WHERE inventory_number = ?');
 $query->execute([$blockedNumber]);
 httpExpect((int) $query->fetchColumn() === 0, 'Geräteanlage trotz Audit-Fehler gespeichert.');
