@@ -24,6 +24,7 @@ function expectUserException(string $class, callable $action): void
 }
 
 $db = database();
+$licensePermissionsAvailable = licensePermissionsAvailable($db);
 $name = 'test-' . bin2hex(random_bytes(12));
 $password = 'test-' . bin2hex(random_bytes(12));
 $db->beginTransaction();
@@ -49,6 +50,114 @@ try {
         expectUser($exception->getCode() === '23000', 'Unerwarteter Datenbankfehler.');
     }
     $id = (int) $user['id'];
+    expectUser(!canReadInventory([]) && !canEditInventory([]), 'Fehlende Inventarrechte wurden gewährt.');
+    expectUser(canReadInventory(['can_read_inventory' => 1]), 'Inventar-Leserecht wird nicht erkannt.');
+    expectUser(!canEditInventory(['can_read_inventory' => 1]), 'Leserecht gewährte unerlaubte Änderungen.');
+    expectUser(!canEditInventory(['can_read_inventory' => 0, 'can_edit_inventory' => 1]),
+        'Änderungsrecht ohne Leserecht wurde akzeptiert.');
+    expectUser(canEditInventory(['can_read_inventory' => 1, 'can_edit_inventory' => 1]),
+        'Inventar-Änderungsrecht wird nicht erkannt.');
+    expectUser(!canManageLicenses([]) && !canViewLicenseKeys([]), 'Fehlende Lizenzrechte wurden gewährt.');
+    expectUser(!canManageLicenses(['can_manage_users' => 1]) && !canViewLicenseKeys(['can_manage_users' => 1]),
+        'Administratoren erhielten automatisch Lizenzrechte.');
+    expectUser(canManageLicenses(['can_manage_licenses' => 1]), 'Lizenzverwaltungsrecht wird nicht erkannt.');
+    expectUser(canViewLicenseKeys(['can_view_license_keys' => 1]), 'Schlüsselanzeigerecht wird nicht erkannt.');
+    expectUser(licenseKeyAccessAllowed(['can_view_license_keys' => 1], true),
+        'Berechtigter Zugriff mit abgeschlossener 2FA wurde abgewiesen.');
+    expectUser(!licenseKeyAccessAllowed(['can_view_license_keys' => 1], false),
+        'Schlüsselanzeige ohne abgeschlossene 2FA wurde zugelassen.');
+    expectUser(!licenseKeyAccessAllowed(['can_manage_users' => 1], true),
+        'Administratoren erhielten automatisch Schlüsselanzeigezugriff.');
+    foreach ([[0, $id, true, false], [$id, -1, true, false], [(string) $id, $id, true, false], [$id, $id, 1, false]] as [$actorId, $userId, $manage, $viewKeys]) {
+        expectUserException(InvalidArgumentException::class, fn() =>
+            setLicensePermissions($db, $actorId, $userId, $manage, $viewKeys));
+    }
+    if ($licensePermissionsAvailable) {
+        $licenseManagerName = 'test-' . bin2hex(random_bytes(12));
+        $keyViewerName = 'test-' . bin2hex(random_bytes(12));
+        createUser($db, $licenseManagerName, $password, false, false, false, null, false, false, true, false);
+        createUser($db, $keyViewerName, $password, false, false, false, null, false, false, false, true);
+        $licenseUsers = $db->prepare(
+            'SELECT id, can_manage_licenses, can_view_license_keys FROM app_users WHERE username = ?'
+        );
+        $licenseUsers->execute([$licenseManagerName]);
+        $licenseManager = $licenseUsers->fetch();
+        $licenseUsers->execute([$keyViewerName]);
+        $keyViewer = $licenseUsers->fetch();
+        expectUser((bool) $licenseManager['can_manage_licenses'] && !(bool) $licenseManager['can_view_license_keys'],
+            'Die Lizenzverwaltung gewährte automatisch Schlüsselanzeige.');
+        expectUser(!(bool) $keyViewer['can_manage_licenses'] && (bool) $keyViewer['can_view_license_keys'],
+            'Das separate Schlüsselanzeigerecht wurde nicht korrekt angelegt.');
+        expectUserException(RuntimeException::class, fn() =>
+            setLicensePermissions($db, (int) $keyViewer['id'], (int) $licenseManager['id'], true, true));
+        setLicensePermissions($db, $id, (int) $licenseManager['id'], false, true);
+        $licenseUsers->execute([$licenseManagerName]);
+        $grantedKeyView = $licenseUsers->fetch();
+        expectUser(!(bool) $grantedKeyView['can_manage_licenses'] && (bool) $grantedKeyView['can_view_license_keys'],
+            'Lizenzrechte konnten nicht unabhängig geändert werden.');
+        setLicensePermissions($db, $id, (int) $licenseManager['id'], false, false);
+        $licenseUsers->execute([$licenseManagerName]);
+        expectUser(!(bool) $licenseUsers->fetch()['can_view_license_keys'], 'Lizenz-Schlüsselanzeigerecht wurde nicht entzogen.');
+    } else {
+        expectUserException(RuntimeException::class, fn() => setLicensePermissions($db, $id, $id, true, false));
+        echo "Lizenzberechtigungs-Datenbanktests übersprungen: Migration noch nicht ausgeführt.\n";
+    }
+    if (inventoryAccessPermissionsAvailable($db)) {
+        $editorName = 'test-' . bin2hex(random_bytes(12));
+        $readerName = 'test-' . bin2hex(random_bytes(12));
+        createUser($db, $editorName, $password, false, false, false, null, false, true);
+        createUser($db, $readerName, $password, false, false, false, null, true, false);
+        $inventoryUsers = $db->prepare(
+            'SELECT id, can_read_inventory, can_edit_inventory FROM app_users WHERE username = ?'
+        );
+        $inventoryUsers->execute([$editorName]);
+        $editor = $inventoryUsers->fetch();
+        $inventoryUsers->execute([$readerName]);
+        $reader = $inventoryUsers->fetch();
+        expectUser((bool) $editor['can_read_inventory'] && (bool) $editor['can_edit_inventory'],
+            'Beim Anlegen schloss das Änderungsrecht das Leserecht nicht ein.');
+        expectUser((bool) $reader['can_read_inventory'] && !(bool) $reader['can_edit_inventory'],
+            'Das reine Leserecht wurde nicht korrekt angelegt.');
+        expectUserException(RuntimeException::class, fn() =>
+            setInventoryAccessPermissions($db, (int) $reader['id'], (int) $editor['id'], true, false));
+        setInventoryAccessPermissions($db, $id, (int) $editor['id'], false, false);
+        $inventoryUsers->execute([$editorName]);
+        $revoked = $inventoryUsers->fetch();
+        expectUser(!(bool) $revoked['can_read_inventory'] && !(bool) $revoked['can_edit_inventory'],
+            'Inventarberechtigungen wurden nicht entzogen.');
+
+        $departingName = 'test-' . bin2hex(random_bytes(12));
+        createUser($db, $departingName, $password, false, true, true, null, true, true,
+            $licensePermissionsAvailable, $licensePermissionsAvailable);
+        $inventoryUsers->execute([$departingName]);
+        $departing = $inventoryUsers->fetch();
+        $departingId = (int) $departing['id'];
+        expectUserException(InvalidArgumentException::class, fn() => deactivateUserAccount($db, $id, $id));
+        expectUserException(RuntimeException::class, fn() =>
+            deactivateUserAccount($db, (int) $reader['id'], $departingId));
+        deactivateUserAccount($db, $id, $departingId);
+        $licenseColumns = $licensePermissionsAvailable
+            ? ', can_manage_licenses, can_view_license_keys'
+            : '';
+        $deactivated = $db->prepare(
+            'SELECT active, can_manage_users, can_manage_handover, can_manage_inventory_settings,
+                    can_read_inventory, can_edit_inventory' . $licenseColumns . ', auth_version
+             FROM app_users WHERE id = ?'
+        );
+        $deactivated->execute([$departingId]);
+        $departing = $deactivated->fetch();
+        expectUser(!(bool) $departing['active'] && !(bool) $departing['can_manage_users']
+            && !(bool) $departing['can_manage_handover'] && !(bool) $departing['can_manage_inventory_settings']
+            && !(bool) $departing['can_read_inventory'] && !(bool) $departing['can_edit_inventory']
+            && (int) $departing['auth_version'] === 1,
+            'Kontodeaktivierung entzog nicht alle Rechte oder invalidierte die Sitzung nicht.');
+        if ($licensePermissionsAvailable) {
+            expectUser(!(bool) $departing['can_manage_licenses'] && !(bool) $departing['can_view_license_keys'],
+                'Kontodeaktivierung entzog die Lizenzrechte nicht.');
+        }
+        expectUserException(InvalidArgumentException::class, fn() =>
+            deactivateUserAccount($db, $id, $departingId));
+    }
     expectUser(canManageInventorySettings(['can_manage_users' => 1]), 'Administratoren fehlt der Einstellungszugriff.');
     expectUser(canManageInventorySettings(['can_manage_inventory_settings' => 1]), 'Das separate Recht wird nicht erkannt.');
     expectUser(!canManageInventorySettings(['can_manage_users' => '0', 'can_manage_inventory_settings' => '0']),

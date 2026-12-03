@@ -26,6 +26,7 @@ require_once dirname(__DIR__) . '/src/users.php';
 require_once dirname(__DIR__) . '/src/two-factor.php';
 require_once dirname(__DIR__) . '/src/totp-key.php';
 require_once dirname(__DIR__) . '/src/audit.php';
+require_once dirname(__DIR__) . '/src/licenses.php';
 
 function h(string $value): string
 {
@@ -48,8 +49,32 @@ function regenerateAuthenticationSession(): void
     }
 }
 
+function licenseCapacityConfirmation(array $input): array
+{
+    if (!isset($input['confirm_over_limit'])) {
+        return [null, null];
+    }
+    if ($input['confirm_over_limit'] !== '1') {
+        throw new InvalidArgumentException('Ungültige Bestätigung der Platzüberschreitung.');
+    }
+    $count = filter_var($input['confirmed_count'] ?? null, FILTER_VALIDATE_INT,
+        ['options' => ['min_range' => 0]]);
+    $quantity = filter_var($input['confirmed_quantity'] ?? null, FILTER_VALIDATE_INT,
+        ['options' => ['min_range' => 1]]);
+    if ($count === false || $quantity === false) {
+        throw new InvalidArgumentException('Ungültige Bestätigung der Platzüberschreitung.');
+    }
+    return [$count, $quantity];
+}
+
 try {
     $db = database();
+    $inventoryAccessPermissionsAvailable = inventoryAccessPermissionsAvailable($db);
+    $licensePermissionsAvailable = licensePermissionsAvailable($db);
+    $licenseCatalogAvailable = licenseCatalogAvailable($db);
+    $licenseKeyStorageAvailable = licenseKeyStorageAvailable($db);
+    $licenseDeviceAssignmentsAvailable = licenseDeviceAssignmentsAvailable($db);
+    $licenseUserAssignmentsAvailable = licenseUserAssignmentsAvailable($db);
     $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
     $numberingLockAvailable = inventoryNumberingLockAvailable($db);
     $plannedDeviceColumnsAvailable = inventoryPlannedDeviceFieldsAvailable($db);
@@ -109,7 +134,13 @@ try {
 }
 
 $canManageInventorySettings = $user !== null && canManageInventorySettings($user);
+$canReadInventory = $inventoryAccessPermissionsAvailable && $user !== null && canReadInventory($user);
+$canEditInventory = $inventoryAccessPermissionsAvailable && $user !== null && canEditInventory($user);
+$canManageLicenses = $licensePermissionsAvailable && $user !== null && canManageLicenses($user);
+$twoFactorComplete = ($_SESSION['two_factor_complete'] ?? false) === true;
+$canDisplayLicenseKeys = $user !== null && licenseKeyAccessAllowed($user, $twoFactorComplete);
 $error = '';
+$licenseAssignmentWarning = null;
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!is_string($_POST['csrf'] ?? null) || !hash_equals($_SESSION['csrf'], $_POST['csrf'])) {
         http_response_code(400);
@@ -230,6 +261,59 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             http_response_code(403);
             exit('Anmeldung erforderlich.');
         }
+        if (in_array($action, [
+            'save_license_product', 'save_license_pool', 'append_license_period', 'archive_license_pool',
+            'store_license_key', 'revoke_license_key', 'assign_license_device', 'unassign_license_device',
+            'assign_license_user', 'unassign_license_user',
+        ], true)) {
+            if (!$licensePermissionsAvailable) {
+                http_response_code(503);
+                exit('Lizenzberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (in_array($action, ['assign_license_device', 'unassign_license_device'], true)) {
+                if (!$inventoryAccessPermissionsAvailable || !$licenseDeviceAssignmentsAvailable) {
+                    http_response_code(503);
+                    exit('Die Geräte-Lizenzzuordnungen sind noch nicht eingerichtet.');
+                }
+                if (in_array($action, ['assign_license_user', 'unassign_license_user'], true)) {
+                    if (!$inventoryAccessPermissionsAvailable || !$licenseUserAssignmentsAvailable) {
+                        http_response_code(503);
+                        exit('Die Benutzer-Lizenzzuordnungen sind noch nicht eingerichtet.');
+                    }
+                    if (!$canReadInventory) {
+                        http_response_code(403);
+                        exit('Für Benutzer-Lizenzzuordnungen ist das Inventar-Leserecht erforderlich.');
+                    }
+                }
+                if (!$canReadInventory) {
+                    http_response_code(403);
+                    exit('Für Geräte-Lizenzzuordnungen ist das Inventar-Leserecht erforderlich.');
+                }
+            }
+            if (!$licenseCatalogAvailable) {
+                http_response_code(503);
+                exit('Die Lizenzdatenbank ist noch nicht eingerichtet.');
+            }
+            if (!$canManageLicenses) {
+                http_response_code(403);
+                exit('Für diese Aktion ist das Lizenzverwaltungsrecht erforderlich.');
+            }
+        }
+        if (in_array($action, ['store_license_key', 'revoke_license_key', 'show_license_key'], true)
+            && !$licenseKeyStorageAvailable) {
+            http_response_code(503);
+            exit('Die Lizenzschlüsseltabelle ist noch nicht eingerichtet.');
+        }
+        if (in_array($action, ['save_device', 'complete_inventory_label'], true)) {
+            if (!$inventoryAccessPermissionsAvailable) {
+                http_response_code(503);
+                exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (!$canEditInventory) {
+                http_response_code(403);
+                exit('Für diese Aktion ist das Inventar-Änderungsrecht erforderlich.');
+            }
+        }
         if ($action === 'logout') {
             auditAppendEvent($db, (int) $user['id'], 'logout_succeeded');
             $_SESSION = [];
@@ -320,23 +404,89 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!is_string($password) || !is_string($confirmation) || !hash_equals($password, $confirmation)) {
                 throw new InvalidArgumentException('Die Passwörter stimmen nicht überein.');
             }
-            foreach (['can_manage_users', 'can_manage_inventory_settings'] as $permission) {
+            foreach ([
+                'can_manage_users', 'can_manage_inventory_settings', 'can_read_inventory', 'can_edit_inventory',
+                'can_manage_licenses', 'can_view_license_keys',
+            ] as $permission) {
                 if (isset($_POST[$permission]) && $_POST[$permission] !== '1') {
                     throw new InvalidArgumentException('Ungültige Berechtigung.');
                 }
+            }
+            if ((isset($_POST['can_read_inventory']) || isset($_POST['can_edit_inventory']))
+                && !$inventoryAccessPermissionsAvailable) {
+                http_response_code(503);
+                exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if ((isset($_POST['can_manage_licenses']) || isset($_POST['can_view_license_keys']))
+                && !$licensePermissionsAvailable) {
+                http_response_code(503);
+                exit('Lizenzberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
             }
             $newAccountId = auditTransaction($db, fn () => createUser(
                 $db, $_POST['new_username'] ?? null, $password,
                 isset($_POST['can_manage_users']), false,
                 isset($_POST['can_manage_inventory_settings']),
-                is_string($_POST['two_factor_profile'] ?? null) ? $_POST['two_factor_profile'] : ''
+                is_string($_POST['two_factor_profile'] ?? null) ? $_POST['two_factor_profile'] : '',
+                isset($_POST['can_read_inventory']),
+                isset($_POST['can_edit_inventory']),
+                isset($_POST['can_manage_licenses']),
+                isset($_POST['can_view_license_keys'])
             ), fn (int $id) => auditAppendEvent($db, (int) $user['id'], 'user_created', [
                 'profile' => is_string($_POST['two_factor_profile'] ?? null) ? $_POST['two_factor_profile'] : 'it_team',
                 'administrator' => isset($_POST['can_manage_users']),
                 'handover_permission' => false,
                 'inventory_settings_permission' => isset($_POST['can_manage_inventory_settings']),
+                'inventory_read_permission' => isset($_POST['can_read_inventory']) || isset($_POST['can_edit_inventory']),
+                'inventory_edit_permission' => isset($_POST['can_edit_inventory']),
+                'module_rights' => array_values(array_filter([
+                    isset($_POST['can_manage_licenses']) ? 'license_management' : null,
+                    isset($_POST['can_view_license_keys']) ? 'license_key_display' : null,
+                ])),
             ], $id, 'user', (string) $id));
             redirectTo('/?konten=1&erstellt=1');
+        }
+        if ($action === 'deactivate_user') {
+            if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+                http_response_code(403);
+                exit('Diese Aktion ist Administratoren mit abgeschlossener Zwei-Faktor-Anmeldung vorbehalten.');
+            }
+            if (($_POST['confirm_deactivation'] ?? null) !== '1') {
+                throw new InvalidArgumentException('Bitte die Kontodeaktivierung bestätigen.');
+            }
+            $accountId = settingId($_POST['account_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => deactivateUserAccount($db, (int) $user['id'], $accountId),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'user_deactivated',
+                    [], $accountId, 'user', (string) $accountId)
+            );
+            redirectTo('/?konten=1&deaktiviert=1');
+        }
+        if ($action === 'set_inventory_access_permissions') {
+            if (!$user['can_manage_users']) {
+                http_response_code(403);
+                exit('Diese Aktion ist nicht erlaubt.');
+            }
+            if (!$inventoryAccessPermissionsAvailable) {
+                http_response_code(503);
+                exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            foreach (['can_read_inventory', 'can_edit_inventory'] as $permission) {
+                if (isset($_POST[$permission]) && $_POST[$permission] !== '1') {
+                    throw new InvalidArgumentException('Ungültige Berechtigung.');
+                }
+            }
+            $accountId = settingId($_POST['account_id'] ?? null, true);
+            $read = isset($_POST['can_read_inventory']);
+            $edit = isset($_POST['can_edit_inventory']);
+            auditTransaction(
+                $db,
+                fn () => setInventoryAccessPermissions($db, (int) $user['id'], $accountId, $read, $edit),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
+                    ['permission' => 'inventory_access', 'read' => $read || $edit, 'edit' => $edit],
+                    $accountId, 'user', (string) $accountId)
+            );
+            redirectTo('/?konten=1');
         }
         if ($action === 'set_inventory_settings_permission') {
             if (!$user['can_manage_users']) {
@@ -352,6 +502,216 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
                     ['permission' => 'inventory_settings', 'allowed' => $allowed], $accountId, 'user', (string) $accountId));
             redirectTo('/?konten=1');
+        }
+        if ($action === 'set_license_permissions') {
+            if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+                http_response_code(403);
+                exit('Diese Aktion ist Administratoren mit abgeschlossener Zwei-Faktor-Anmeldung vorbehalten.');
+            }
+            if (!$licensePermissionsAvailable) {
+                http_response_code(503);
+                exit('Lizenzberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            foreach (['can_manage_licenses', 'can_view_license_keys'] as $permission) {
+                if (isset($_POST[$permission]) && $_POST[$permission] !== '1') {
+                    throw new InvalidArgumentException('Ungültige Berechtigung.');
+                }
+            }
+            $accountId = settingId($_POST['account_id'] ?? null, true);
+            $manage = isset($_POST['can_manage_licenses']);
+            $viewKeys = isset($_POST['can_view_license_keys']);
+            auditTransaction(
+                $db,
+                fn () => setLicensePermissions($db, (int) $user['id'], $accountId, $manage, $viewKeys),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
+                    ['permission' => 'license_module', 'manage' => $manage, 'display' => $viewKeys],
+                    $accountId, 'user', (string) $accountId)
+            );
+            redirectTo('/?konten=1');
+        }
+        if ($action === 'save_license_product') {
+            $productId = settingId($_POST['product_id'] ?? null);
+            auditTransaction(
+                $db,
+                fn () => saveLicenseProduct($db, $_POST, (int) $user['id'], $productId),
+                fn (int $id) => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $productId === null ? 'license_product_created' : 'license_product_updated',
+                    [], null, 'software_product', (string) $id
+                )
+            );
+            redirectTo('/?lizenzen=1&gespeichert=1');
+        }
+        if ($action === 'save_license_pool') {
+            $poolId = settingId($_POST['pool_id'] ?? null);
+            auditTransaction(
+                $db,
+                fn () => saveLicensePool($db, $_POST, (int) $user['id'], $poolId),
+                fn (int $id) => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $poolId === null ? 'license_pool_created' : 'license_pool_updated',
+                    [], null, 'license_pool', (string) $id
+                )
+            );
+            redirectTo('/?lizenzen=1&gespeichert=1');
+        }
+        if ($action === 'append_license_period') {
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => appendLicensePeriod($db, (int) $user['id'], $poolId, $_POST),
+                fn (int $id) => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_period_added',
+                    [], null, 'license_period', (string) $id
+                )
+            );
+            redirectTo('/?lizenzen=1&gespeichert=1');
+        }
+        if ($action === 'archive_license_pool') {
+            if (($_POST['confirm_archive'] ?? null) !== '1') {
+                throw new InvalidArgumentException('Bitte das Archivieren bestätigen.');
+            }
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => archiveLicensePool($db, (int) $user['id'], $poolId),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_pool_archived',
+                    [], null, 'license_pool', (string) $poolId
+                )
+            );
+            redirectTo('/?lizenzen=1&archiviert=1');
+        }
+        if ($action === 'assign_license_device') {
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $deviceId = settingId($_POST['device_id'] ?? null, true);
+            [$confirmedCount, $confirmedQuantity] = licenseCapacityConfirmation($_POST);
+            auditTransaction(
+                $db,
+                fn () => assignLicenseDevice(
+                    $db, (int) $user['id'], $poolId, $deviceId, $confirmedCount, $confirmedQuantity
+                ),
+                fn (int $assignmentId) => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_device_assigned',
+                    ['pool_id' => $poolId, 'device_id' => $deviceId], null, 'license_assignment', (string) $assignmentId
+                )
+            );
+            redirectTo('/?lizenzen=1&zugeordnet=1');
+        }
+        if ($action === 'unassign_license_device') {
+            if (($_POST['confirm_unassign'] ?? null) !== '1') {
+                throw new InvalidArgumentException('Bitte das Entfernen der Zuordnung bestätigen.');
+            }
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $assignmentId = settingId($_POST['assignment_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => unassignLicenseDevice($db, (int) $user['id'], $poolId, $assignmentId),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_device_unassigned',
+                    ['pool_id' => $poolId], null, 'license_assignment', (string) $assignmentId
+                )
+            );
+            redirectTo('/?lizenzen=1&zuordnung_entfernt=1');
+        }
+        if ($action === 'assign_license_user') {
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $userName = licenseUserName($_POST['user_name'] ?? null);
+            [$confirmedCount, $confirmedQuantity] = licenseCapacityConfirmation($_POST);
+            auditTransaction(
+                $db,
+                fn () => assignLicenseUser($db, (int) $user['id'], $poolId, $userName, $confirmedCount, $confirmedQuantity),
+                fn (int $assignmentId) => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_user_assigned',
+                    ['pool_id' => $poolId], null, 'license_user_assignment', (string) $assignmentId
+                )
+            );
+            redirectTo('/?lizenzen=1&benutzer_zugeordnet=1');
+        }
+        if ($action === 'unassign_license_user') {
+            if (($_POST['confirm_unassign'] ?? null) !== '1') {
+                throw new InvalidArgumentException('Bitte das Entfernen der Zuordnung bestätigen.');
+            }
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $assignmentId = settingId($_POST['assignment_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => unassignLicenseUser($db, (int) $user['id'], $poolId, $assignmentId),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_user_unassigned',
+                    ['pool_id' => $poolId], null, 'license_user_assignment', (string) $assignmentId
+                )
+            );
+            redirectTo('/?lizenzen=1&benutzer_zuordnung_entfernt=1');
+        }
+        if ($action === 'store_license_key') {
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => storeLicenseKey($db, (int) $user['id'], $poolId, $_POST['license_key'] ?? null),
+                fn (int $id) => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_key_stored',
+                    ['pool_id' => $poolId], null, 'license_key', (string) $id
+                )
+            );
+            redirectTo('/?lizenzen=1&schluessel_gespeichert=1');
+        }
+        if ($action === 'revoke_license_key') {
+            if (($_POST['confirm_revoke'] ?? null) !== '1') {
+                throw new InvalidArgumentException('Bitte den Schlüsselwiderruf bestätigen.');
+            }
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $keyId = settingId($_POST['key_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => revokeLicenseKey($db, (int) $user['id'], $poolId, $keyId),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_key_revoked',
+                    ['pool_id' => $poolId], null, 'license_key', (string) $keyId
+                )
+            );
+            redirectTo('/?lizenzen=1&schluessel_widerrufen=1');
+        }
+        if ($action === 'show_license_key') {
+            if (!$licensePermissionsAvailable) {
+                http_response_code(503);
+                exit('Lizenzberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (!$licenseCatalogAvailable) {
+                http_response_code(503);
+                exit('Die Lizenzdatenbank ist noch nicht eingerichtet.');
+            }
+            if (!$inventoryAccessPermissionsAvailable) {
+                http_response_code(503);
+                exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (!$canReadInventory) {
+                http_response_code(403);
+                exit('Für die Lizenzschlüsselanzeige ist das Inventar-Leserecht erforderlich.');
+            }
+            if (!$canDisplayLicenseKeys) {
+                http_response_code(403);
+                exit('Die Klartextanzeige erfordert das separate Schlüsselrecht und eine abgeschlossene 2FA.');
+            }
+            $keyId = settingId($_POST['key_id'] ?? null, true);
+            $keyRecord = auditTransaction(
+                $db,
+                fn () => readLicenseKey($db, (int) $user['id'], $keyId, $twoFactorComplete),
+                fn (array $secret) => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_key_viewed',
+                    ['pool_id' => $secret['pool_id']], null, 'license_key', (string) $keyId
+                )
+            );
+            $plaintext = $keyRecord['value'];
+            unset($keyRecord);
+            session_write_close();
+            header('Content-Type: text/plain; charset=UTF-8');
+            header('Content-Security-Policy: default-src \'none\'; frame-ancestors \'none\'');
+            header('Cache-Control: no-store, private, max-age=0');
+            header('Pragma: no-cache');
+            header('Referrer-Policy: no-referrer');
+            echo $plaintext;
+            exit;
         }
         if ($action === 'complete_inventory_label') {
             if (!inventoryPositionExpansionAvailable($db)) {
@@ -481,23 +841,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         http_response_code(403);
         exit('Diese Aktion ist nicht erlaubt.');
+    } catch (LicenseDeviceCapacityException|LicenseUserCapacityException $exception) {
+        $licenseAssignmentWarning = $exception;
+        $error = 'Die gekaufte Platzzahl würde überschritten. Bitte die Zuordnung unten prüfen und bestätigen.';
+        http_response_code(409);
+    } catch (LicenseKeyAccessDeniedException) {
+        $error = 'Die Klartextanzeige erfordert das separate Schlüsselrecht und eine abgeschlossene 2FA.';
+        http_response_code(403);
     } catch (InvalidArgumentException $exception) {
         $error = $exception->getMessage();
         http_response_code(400);
     } catch (PDOException $exception) {
-        error_log($exception->getMessage());
+        $licenseAction = str_starts_with($action, 'save_license_') || str_starts_with($action, 'append_license_')
+            || str_starts_with($action, 'archive_license_') || str_ends_with($action, '_license_key')
+            || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user');
+        error_log(($licenseAction ? 'Lizenzverwaltung: ' : '')
+            . $exception->getMessage());
         $error = $exception->getCode() === '23000'
             ? ($action === 'save_inventory_room'
                 ? 'Raumname oder Raumkürzel ist bereits vergeben.'
                 : (in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)
                 ? 'Die Inventareinstellung ist bereits vorhanden oder wird noch verwendet.'
+                : ($action === 'save_license_product'
+                ? 'Dieses Softwareprodukt mit diesem Herausgeber ist bereits vorhanden.'
+                : (in_array($action, ['save_license_pool', 'append_license_period', 'archive_license_pool'], true)
+                ? 'Der Lizenzbestand oder die Laufzeit ist bereits vorhanden oder verletzt eine Datenbankregel.'
                 : ($action === 'create_user' ? 'Das Benutzerkonto konnte nicht angelegt werden; der Benutzername ist möglicherweise bereits vergeben.'
-                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.')))
+                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.')))))
             : 'Datenbankfehler. Bitte das Serverprotokoll prüfen.';
         http_response_code(400);
     } catch (RuntimeException $exception) {
-        error_log('2FA- oder Kontofehler: ' . $exception->getMessage());
-        $error = 'Aktion nicht möglich. Bitte Schlüsseldatei, Kontostatus und Serverprotokoll prüfen.';
+        $licenseAction = str_starts_with($action, 'save_license_')
+            || str_starts_with($action, 'append_license_')
+            || str_starts_with($action, 'archive_license_')
+            || str_ends_with($action, '_license_key')
+            || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user');
+        $licenseKeyAction = str_ends_with($action, '_license_key');
+        error_log(($licenseAction ? 'Lizenzverwaltung: ' : '2FA- oder Kontofehler: ')
+            . $exception->getMessage());
+        $error = $licenseKeyAction
+            ? 'Lizenzschlüsselaktion nicht möglich. Bitte Schlüsselkonfiguration, Berechtigung und Serverprotokoll prüfen.'
+            : ($licenseAction
+            ? 'Lizenzaktion nicht möglich. Bitte Berechtigung, Datenbankmigration und Serverprotokoll prüfen.'
+            : 'Aktion nicht möglich. Bitte Schlüsseldatei, Kontostatus und Serverprotokoll prüfen.');
         http_response_code(500);
     }
 }
@@ -529,9 +915,53 @@ if (array_key_exists('id', $_GET)) {
         exit('Ungültige Geräte-ID.');
     }
 }
+$inventoryReadRequested = isset($_GET['geraete']) || $id !== null || isset($_GET['etiketten']);
+$inventoryEditRequested = isset($_GET['neu']);
+$licenseReadRequested = isset($_GET['lizenzen']);
+if ($user !== null && ($inventoryReadRequested || $inventoryEditRequested)) {
+    if (!$inventoryAccessPermissionsAvailable) {
+        http_response_code(503);
+        exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+    }
+    if (($inventoryReadRequested && !$canReadInventory)
+        || ($inventoryEditRequested && !$canEditInventory)) {
+        http_response_code(403);
+        exit('Für diese Seite ist eine Inventarberechtigung erforderlich.');
+    }
+}
+if ($user !== null && $licenseReadRequested) {
+    if (!$inventoryAccessPermissionsAvailable) {
+        http_response_code(503);
+        exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+    }
+    if (!$canReadInventory) {
+        http_response_code(403);
+        exit('Für die Lizenzübersicht ist das Inventar-Leserecht erforderlich.');
+    }
+}
 $device = null;
 if ($user !== null && $id) {
-    $query = $db->prepare('SELECT * FROM devices WHERE id = ?');
+    $areaExpression = $plannedDeviceFieldsAvailable ? 'COALESCE(area.name, room.name)' : 'area.name';
+    $locationExpression = $plannedDeviceFieldsAvailable ? 'COALESCE(actual_location.name, d.location)' : 'd.location';
+    $conditionExpression = $plannedDeviceFieldsAvailable
+        ? 'COALESCE(device_condition.name, d.device_condition)' : 'd.device_condition';
+    $statusExpression = $plannedDeviceFieldsAvailable ? 'status.name' : "''";
+    $deviceSelect = "SELECT d.*, {$areaExpression} AS display_area, device_type.name AS type_name,
+                            device_group.name AS group_name, category.name AS category_name,
+                            {$statusExpression} AS status_name, {$locationExpression} AS display_location,
+                            {$conditionExpression} AS display_condition";
+    $deviceJoins = " FROM devices d
+                     LEFT JOIN inventory_settings area ON area.id = d.inventory_area_id AND area.kind = 'area'
+                     LEFT JOIN inventory_settings device_group ON device_group.id = d.inventory_group_id AND device_group.kind = 'group'
+                     LEFT JOIN inventory_settings category ON category.id = d.inventory_category_id AND category.kind = 'category'
+                     LEFT JOIN inventory_settings device_type ON device_type.id = category.type_id AND device_type.kind = 'type'";
+    if ($plannedDeviceFieldsAvailable) {
+        $deviceJoins .= " LEFT JOIN inventory_rooms room ON room.id = d.inventory_room_id
+                          LEFT JOIN inventory_settings status ON status.id = d.inventory_status_id AND status.kind = 'status'
+                          LEFT JOIN inventory_settings device_condition ON device_condition.id = d.inventory_condition_id AND device_condition.kind = 'condition'
+                          LEFT JOIN inventory_settings actual_location ON actual_location.id = d.inventory_location_id AND actual_location.kind = 'location'";
+    }
+    $query = $db->prepare($deviceSelect . $deviceJoins . ' WHERE d.id = ?');
     $query->execute([$id]);
     $device = $query->fetch();
     if (!$device) {
@@ -624,7 +1054,7 @@ if ($user !== null && $settingKind !== null && in_array($settingKind, additional
         exit('Die erweiterten Inventareinstellungen sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
     }
 }
-if ($user !== null && ($device || isset($_GET['neu']) || $settingKind !== null)) {
+if ($user !== null && ($device || isset($_GET['neu']) || ($settingKind !== null && $canManageInventorySettings))) {
     $kindsToLoad = ['area', 'type', 'group', 'category'];
     if ($plannedDeviceFieldsAvailable) {
         array_push($kindsToLoad, 'status', 'condition', 'location');
@@ -646,13 +1076,37 @@ if ($user !== null && $settingKind !== null && $additionalSettingsAvailable && i
 }
 $showInventory = isset($_GET['geraete']) && $id === null
     && !isset($_GET['neu']) && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
-    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten']) && $settingKind === null;
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
+    && !isset($_GET['lizenzen']) && $settingKind === null;
+$showLicenses = $licenseReadRequested && $id === null && !isset($_GET['neu'])
+    && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
+    && $settingKind === null;
 $showDashboard = $id === null && !isset($_GET['geraete']) && !isset($_GET['neu'])
     && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
-    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten']) && $settingKind === null;
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
+    && !isset($_GET['lizenzen']) && $settingKind === null;
 $labelRows = [];
 $labelsAvailable = false;
+$licenseSearch = '';
+$licenseProductRows = [];
+$licensePoolRows = [];
+$licensePeriodsByPool = [];
+$licenseKeyRecordsByPool = [];
+$licenseAssignmentsByPool = [];
+$licenseUserAssignmentsByPool = [];
+$licenseAssignmentDevices = [];
+$deviceLicenseRows = [];
 if ($user !== null) {
+    if ($device && $licenseCatalogAvailable && $licenseDeviceAssignmentsAvailable) {
+        try {
+            $deviceLicenseRows = deviceLicenseAssignments($db, (int) $device['id']);
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Geräte-Lizenzzuordnungen: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Die Geräte-Lizenzzuordnungen sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+        }
+    }
     if (isset($_GET['etiketten'])) {
         try {
             $labelsAvailable = inventoryPositionExpansionAvailable($db);
@@ -676,6 +1130,44 @@ if ($user !== null) {
             error_log('Sicherheitsprotokoll konnte nicht geprüft werden: ' . $exception->getMessage());
             http_response_code(503);
             exit('Das Sicherheitsprotokoll ist nicht verfügbar oder seine Integrität kann nicht bestätigt werden. Bitte Betriebsteam informieren.');
+        }
+    }
+    if ($showLicenses && $licenseCatalogAvailable) {
+        try {
+            $licenseSearch = field($_GET, 'suche', 150, false);
+            $licenseProductRows = licenseProducts($db);
+            $licensePoolRows = licensePools($db, $licenseSearch);
+            $poolIds = array_map(static fn (array $pool): int => (int) $pool['id'], $licensePoolRows);
+            if ($licenseDeviceAssignmentsAvailable) {
+                foreach (licenseDeviceAssignments($db, $poolIds) as $assignment) {
+                    $licenseAssignmentsByPool[(int) $assignment['license_pool_id']][] = $assignment;
+                }
+                if ($licenseUserAssignmentsAvailable) {
+                    foreach (licenseUserAssignments($db, $poolIds) as $assignment) {
+                        $licenseUserAssignmentsByPool[(int) $assignment['license_pool_id']][] = $assignment;
+                    }
+                }
+                if ($canManageLicenses) {
+                    $licenseAssignmentDevices = $db->query(
+                        'SELECT id, inventory_number, designation FROM devices ORDER BY inventory_number, id'
+                    )->fetchAll();
+                }
+            }
+            foreach (licensePeriods($db) as $period) {
+                $licensePeriodsByPool[(int) $period['license_pool_id']][] = $period;
+            }
+            if ($licenseKeyStorageAvailable) {
+                foreach (licenseKeyRecordsForPools($db, $poolIds) as $keyRecord) {
+                    $licenseKeyRecordsByPool[(int) $keyRecord['license_pool_id']][] = $keyRecord;
+                }
+            }
+        } catch (InvalidArgumentException $exception) {
+            http_response_code(400);
+            exit('Ungültiger Suchbegriff.');
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Lizenzübersicht: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Die Lizenzübersicht ist nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
         }
     }
     if (isset($_GET['neu']) && $id === null) {
@@ -742,9 +1234,17 @@ if ($user !== null) {
         $devices = $query->fetchAll();
     }
     if ($user['can_manage_users'] && isset($_GET['konten'])) {
+        $inventoryPermissionFields = $inventoryAccessPermissionsAvailable
+            ? 'can_read_inventory, can_edit_inventory'
+            : '0 AS can_read_inventory, 0 AS can_edit_inventory';
+        $licensePermissionFields = $licensePermissionsAvailable
+            ? 'can_manage_licenses, can_view_license_keys'
+            : '0 AS can_manage_licenses, 0 AS can_view_license_keys';
         $accounts = $db->query(
-            'SELECT id, username, can_manage_users, can_manage_inventory_settings, active,
-                    two_factor_profile, totp_secret IS NOT NULL AS has_two_factor FROM app_users ORDER BY username'
+            'SELECT id, username, can_manage_users, can_manage_inventory_settings, ' . $inventoryPermissionFields . ',
+                    ' . $licensePermissionFields . ',
+                    active, two_factor_profile, totp_secret IS NOT NULL AS has_two_factor
+             FROM app_users ORDER BY username'
         )->fetchAll();
         $profiles = $db->query('SELECT profile, required FROM two_factor_profiles ORDER BY profile')->fetchAll();
         $adminCountWithTwoFactor = (int) $db->query('SELECT COUNT(*) FROM app_users WHERE active = 1 AND can_manage_users = 1 AND totp_secret IS NOT NULL')->fetchColumn();
@@ -769,6 +1269,9 @@ $csrf = h($_SESSION['csrf']);
 </details></nav><?php endif ?></header>
 <?php if ($error !== ''): ?><p class="error" role="alert"><?= h($error) ?></p><?php endif ?>
 <?php if ($inventoryNotice !== null): ?><p role="status"><?= h($inventoryNotice) ?></p><?php endif ?>
+<?php if ($user !== null && !$inventoryAccessPermissionsAvailable): ?>
+<p class="error">Inventarzugriffe sind bis zur Einrichtung der Inventarberechtigungen gesperrt. Bitte die vorgesehene Migration ausführen.</p>
+<?php endif ?>
 <?php if ($user !== null && !$inventoryHistoryAvailable): ?>
 <p class="error">Die Inventarnummernhistorie ist noch nicht eingerichtet. Frühere Inventarnummern sind nicht gegen Wiedervergabe geschützt.</p>
 <?php endif ?>
@@ -807,8 +1310,13 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <p class="error">Zwei-Faktor-Anmeldung wird dringend empfohlen. Richte sie mit einer App wie Microsoft Authenticator oder Aegis ein:
 <a href="/?profil=1">Zur Einrichtung</a>.</p><?php endif ?>
 <nav class="page-actions" aria-label="Hauptnavigation"><a class="button" href="/">Dashboard</a>
+<?php if ($canReadInventory): ?>
 <a class="button" href="/?geraete=1">Geräteübersicht</a>
+<a class="button" href="/?lizenzen=1">Lizenzübersicht</a>
+<?php endif ?>
+<?php if ($canEditInventory): ?>
 <a class="button" href="/?neu=1">Gerät anlegen</a>
+<?php endif ?>
 <?php if ($user['can_manage_users']): ?><a class="button" href="/?konten=1">Benutzerkonten</a><?php endif ?></nav>
 <?php if ($user['can_manage_users']): ?><p><a class="button" href="/?protokoll=1">Sicherheitsprotokoll</a></p><?php endif ?>
 <?php if ($canManageInventorySettings): ?><p><a class="button" href="/?inventareinstellungen=1">Inventareinstellungen</a></p><?php endif ?>
@@ -816,11 +1324,20 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <h2>Dashboard</h2>
 <p>Wähle einen Bereich aus.</p>
 <div class="dashboard-grid">
+<?php if ($canReadInventory): ?>
 <section class="dashboard-card"><h3>Geräteverwaltung</h3>
-<p>Geräte und Standorte verwalten.</p>
+<p><?= $canEditInventory ? 'Geräte und Standorte verwalten.' : 'Geräte und Standorte einsehen.' ?></p>
 <a class="button" href="/?geraete=1">Geräteübersicht öffnen</a>
+<?php if ($canEditInventory): ?>
 <a class="button" href="/?neu=1">Gerät anlegen</a>
+<?php endif ?>
 <a class="button" href="/?etiketten=1">Etiketten-Wiedervorlage</a></section>
+<?php endif ?>
+<?php if ($canReadInventory): ?>
+<section class="dashboard-card"><h3>Softwarelizenzen</h3>
+<p><?= $canManageLicenses ? 'Produkte, Lizenzbestände und Laufzeiten verwalten.' : 'Lizenzmetadaten einsehen.' ?></p>
+<a class="button" href="/?lizenzen=1">Lizenzübersicht öffnen</a></section>
+<?php endif ?>
 <?php if ($user['can_manage_users']): ?>
 <section class="dashboard-card"><h3>Benutzerkonten</h3>
 <p>Konten anlegen und Berechtigungen vergeben.</p>
@@ -828,6 +1345,258 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <?php endif ?>
 </div>
 <p class="dashboard-future">Für später vorgesehen: persönliche Dashboard-Elemente und eine Übersicht der Ticketnachrichten. Diese Funktionen sind noch nicht verfügbar.</p>
+<?php endif ?>
+<?php if ($showLicenses): ?>
+<h2>Lizenzverwaltung</h2>
+<?php if (isset($_GET['gespeichert'])): ?><p role="status">Die Lizenzdaten wurden gespeichert.</p><?php endif ?>
+<?php if (isset($_GET['archiviert'])): ?><p role="status">Der Lizenzbestand wurde archiviert.</p><?php endif ?>
+<?php if (isset($_GET['schluessel_gespeichert'])): ?><p role="status">Der Lizenzschlüssel wurde verschlüsselt gespeichert.</p><?php endif ?>
+<?php if (isset($_GET['schluessel_widerrufen'])): ?><p role="status">Der Lizenzschlüssel wurde widerrufen.</p><?php endif ?>
+<?php if (isset($_GET['zugeordnet'])): ?><p role="status">Das Gerät wurde dem Lizenzbestand zugeordnet.</p><?php endif ?>
+<?php if (isset($_GET['zuordnung_entfernt'])): ?><p role="status">Die Gerätezuordnung wurde entfernt.</p><?php endif ?>
+<?php if (isset($_GET['benutzer_zugeordnet'])): ?><p role="status">Die Benutzerkennung wurde dem Lizenzbestand zugeordnet.</p><?php endif ?>
+<?php if (isset($_GET['benutzer_zuordnung_entfernt'])): ?><p role="status">Die Benutzerzuordnung wurde entfernt.</p><?php endif ?>
+<?php if (!$licenseCatalogAvailable): ?>
+<p class="error" role="status">Der Lizenzkatalog ist noch nicht eingerichtet. Die Tabellenmigration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<?php if ($licenseKeyStorageAvailable): ?>
+<p>Schlüssel werden verschlüsselt gespeichert. Die Klartextanzeige erfordert das separate Schlüsselrecht und eine abgeschlossene 2FA. Trage keine Schlüssel in Notiz- oder Vertragsfelder ein.</p>
+<?php else: ?>
+<p class="error" role="status">Die verschlüsselte Schlüsselverwaltung ist noch nicht eingerichtet. Führe zuerst die dokumentierte Schlüsseltabellenmigration aus.</p>
+<?php endif ?>
+<?php if ($licenseKeyStorageAvailable && canViewLicenseKeys($user) && !$twoFactorComplete): ?>
+<p role="status">Für die Klartextanzeige ist eine abgeschlossene 2FA erforderlich. <a href="/?profil=1">2FA im Profil einrichten</a>.</p>
+<?php endif ?>
+<?php if (!$licenseDeviceAssignmentsAvailable): ?>
+<p class="error" role="status">Geräte-Lizenzzuordnungen sind noch nicht eingerichtet. Führe zuerst die dokumentierte Tabellenmigration aus.</p>
+<?php endif ?>
+<?php if (!$licenseUserAssignmentsAvailable): ?>
+<p class="error" role="status">Benutzer-Lizenzzuordnungen sind noch nicht eingerichtet. Führe zuerst die dokumentierte Tabellenmigration aus.</p>
+<?php endif ?>
+<?php if ($licenseAssignmentWarning !== null): ?>
+<section role="alert">
+<h3>Platzüberschreitung bestätigen</h3>
+<?php foreach ($licensePoolRows as $warningPool): ?>
+<?php if ((int) $warningPool['id'] === $licenseAssignmentWarning->poolId): ?>
+<p>Lizenzbestand <?= (int) $warningPool['id'] ?>: <?= h($warningPool['product_name']) ?></p>
+<?php break; endif ?><?php endforeach ?>
+<?php $userWarning = $licenseAssignmentWarning instanceof LicenseUserCapacityException; ?>
+<p>Für <?= h($userWarning ? $licenseAssignmentWarning->userName : $licenseAssignmentWarning->inventoryNumber) ?>
+würde die Anzahl zugeordneter <?= $userWarning ? 'Benutzerkennungen' : 'Geräte' ?> von
+<?= $licenseAssignmentWarning->assignedCount ?> auf <?= $licenseAssignmentWarning->assignedCount + 1 ?>
+steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="<?= $userWarning ? 'assign_license_user' : 'assign_license_device' ?>">
+<input type="hidden" name="pool_id" value="<?= $licenseAssignmentWarning->poolId ?>">
+<?php if ($userWarning): ?>
+<input type="hidden" name="user_name" value="<?= h($licenseAssignmentWarning->userName) ?>">
+<?php else: ?>
+<input type="hidden" name="device_id" value="<?= $licenseAssignmentWarning->deviceId ?>">
+<?php endif ?>
+<input type="hidden" name="confirmed_count" value="<?= $licenseAssignmentWarning->assignedCount ?>">
+<input type="hidden" name="confirmed_quantity" value="<?= $licenseAssignmentWarning->quantity ?>">
+<button name="confirm_over_limit" value="1">Platzüberschreitung bestätigen und zuordnen</button>
+<a href="/?lizenzen=1">Abbrechen</a></form></section>
+<?php endif ?>
+<form method="get" action="/">
+<input type="hidden" name="lizenzen" value="1">
+<label>Suche nach Produkt, Herausgeber, Lieferant, Vertragsreferenz<?= $licenseDeviceAssignmentsAvailable ? ', zugeordnetem Gerät (Inventarnummer oder Bezeichnung)' : '' ?><?= $licenseUserAssignmentsAvailable ? ' oder Benutzerkennung' : '' ?>
+<input name="suche" maxlength="150" value="<?= h($licenseSearch) ?>"></label>
+<button>Suchen</button></form>
+<h3>Lizenzbestände</h3>
+<?php if ($licensePoolRows === []): ?><p>Keine Lizenzbestände gefunden.</p><?php else: ?>
+<div class="table-wrap"><table><thead><tr><th>Produkt</th><th>Modell</th><th>Plätze</th><th>Status</th>
+<th>Lieferant</th><th>Gültigkeit</th><th>Kaufpreis</th><th>Vertragsreferenz</th><th>Aktionen</th></tr></thead><tbody>
+<?php foreach ($licensePoolRows as $pool): ?>
+<?php $poolStatusLabel = licensePoolStatusLabel($pool); ?>
+<?php $poolAssignments = $licenseAssignmentsByPool[(int) $pool['id']] ?? []; ?>
+<?php $poolUserAssignments = $licenseUserAssignmentsByPool[(int) $pool['id']] ?? []; ?>
+<tr><td><?= h($pool['product_name'] . ($pool['publisher'] !== '' ? ' – ' . $pool['publisher'] : '')) ?></td>
+<td><?= h(licenseModelLabels()[$pool['license_model']] ?? $pool['license_model']) ?></td>
+<td><?= $pool['purchased_quantity'] === null ? 'Unbegrenzt' : h((string) $pool['purchased_quantity']) ?>
+<?php if ($licenseDeviceAssignmentsAvailable && $pool['license_model'] === 'device'): ?>
+<br><?= count($poolAssignments) ?> zugeordnet,
+<?php $remaining = (int) $pool['purchased_quantity'] - count($poolAssignments); ?>
+<?= $remaining >= 0 ? $remaining . ' frei' : abs($remaining) . ' überzählig' ?>
+<?php elseif ($licenseUserAssignmentsAvailable && $pool['license_model'] === 'user'): ?>
+<br><?= count($poolUserAssignments) ?> zugeordnet,
+<?php $remaining = (int) $pool['purchased_quantity'] - count($poolUserAssignments); ?>
+<?= $remaining >= 0 ? $remaining . ' frei' : abs($remaining) . ' überzählig' ?>
+<?php endif ?></td>
+<td><?= h($poolStatusLabel) ?></td>
+<td><?= h($pool['supplier']) ?></td>
+<td><?php if ($pool['valid_from'] === null): ?>Keine Laufzeit erfasst<?php else: ?>
+<?= h($pool['valid_from']) ?> – <?= h($pool['expires_on'] ?? 'ohne Ablaufdatum') ?>
+<?php if ($pool['renewal_cycle'] !== null): ?>
+(<?= h(['manual' => 'manuell', 'monthly' => 'monatlich', 'annual' => 'jährlich', 'other' => 'sonstiger'][$pool['renewal_cycle']] ?? $pool['renewal_cycle']) ?>)
+<?php endif ?>
+<?php endif ?></td>
+<td><?= $pool['purchase_price'] === null ? '—' : h(number_format((float) $pool['purchase_price'], 2, ',', '.')) ?></td>
+<td><?= h($pool['contract_reference']) ?></td><td>
+<?php $poolPeriods = $licensePeriodsByPool[(int) $pool['id']] ?? []; ?>
+<?php if ($poolPeriods !== []): ?><details><summary>Laufzeitverlauf (<?= count($poolPeriods) ?>)</summary>
+<ul><?php foreach ($poolPeriods as $period): ?><li><?= h($period['valid_from']) ?> – <?= h($period['expires_on'] ?? 'ohne Ablaufdatum') ?>
+(<?= h(['manual' => 'manuell', 'monthly' => 'monatlich', 'annual' => 'jährlich', 'other' => 'sonstiger'][$period['renewal_cycle']] ?? $period['renewal_cycle']) ?>)</li><?php endforeach ?></ul></details><?php endif ?>
+<?php if ($licenseDeviceAssignmentsAvailable && in_array($pool['license_model'], ['device', 'site'], true)): ?>
+<details><summary>Gerätezuordnungen (<?= count($poolAssignments) ?>)</summary>
+<?php if ($poolAssignments === []): ?><p>Keine Geräte zugeordnet.</p><?php else: ?>
+<ul><?php foreach ($poolAssignments as $assignment): ?>
+<li><a href="/?id=<?= (int) $assignment['device_id'] ?>"><?= h($assignment['inventory_number']) ?></a>
+<?= $assignment['designation'] !== '' ? ' – ' . h($assignment['designation']) : '' ?>
+<?php if ($canManageLicenses): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unassign_license_device">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<input type="hidden" name="assignment_id" value="<?= (int) $assignment['id'] ?>">
+<label><input type="checkbox" name="confirm_unassign" value="1" required> Entfernen bestätigen</label>
+<button>Zuordnung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageLicenses && $pool['status'] === 'active'): ?>
+<?php if ($licenseAssignmentDevices === []): ?><p>Es sind keine Geräte vorhanden.</p><?php else: ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="assign_license_device">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<label>Gerät <select name="device_id" required><option value="">Bitte auswählen</option>
+<?php foreach ($licenseAssignmentDevices as $assignmentDevice): ?>
+<option value="<?= (int) $assignmentDevice['id'] ?>"><?= h($assignmentDevice['inventory_number']
+    . ($assignmentDevice['designation'] !== '' ? ' – ' . $assignmentDevice['designation'] : '')) ?></option>
+<?php endforeach ?></select></label><button>Gerät zuordnen</button></form>
+<?php endif ?><?php endif ?></details>
+<?php endif ?>
+<?php if ($licenseUserAssignmentsAvailable && $pool['license_model'] === 'user'): ?>
+<details><summary>Benutzerzuordnungen (<?= count($poolUserAssignments) ?>)</summary>
+<?php if ($poolUserAssignments === []): ?><p>Keine Benutzerkennungen zugeordnet.</p><?php else: ?>
+<ul><?php foreach ($poolUserAssignments as $assignment): ?>
+<li><?= h($assignment['user_name']) ?>
+<?php if ($canManageLicenses): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unassign_license_user">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<input type="hidden" name="assignment_id" value="<?= (int) $assignment['id'] ?>">
+<label><input type="checkbox" name="confirm_unassign" value="1" required> Entfernen bestätigen</label>
+<button>Zuordnung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageLicenses && $pool['status'] === 'active'): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="assign_license_user">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<label>Schulischer Anmeldename <input name="user_name" maxlength="150" required></label>
+<button>Benutzerkennung zuordnen</button></form>
+<?php endif ?></details>
+<?php endif ?>
+<?php if ($licenseKeyStorageAvailable): ?>
+<?php $poolKeyRecords = $licenseKeyRecordsByPool[(int) $pool['id']] ?? []; ?>
+<?php $activeKeyCount = count(array_filter($poolKeyRecords, static fn (array $record): bool => $record['status'] === 'active')); ?>
+<details><summary>Lizenzschlüssel (<?= $activeKeyCount ?> aktiv)</summary>
+<?php if ($poolKeyRecords === []): ?><p>Keine Schlüssel hinterlegt.</p><?php else: ?>
+<ul><?php foreach ($poolKeyRecords as $keyRecord): ?>
+<li>Schlüssel, gespeichert am <?= h($keyRecord['created_at']) ?> –
+<?= $keyRecord['status'] === 'active' ? 'aktiv' : 'widerrufen am ' . h($keyRecord['revoked_at'] ?? '') ?>
+<?php if ($keyRecord['status'] === 'active' && $pool['status'] !== 'archived' && $canDisplayLicenseKeys): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="show_license_key">
+<input type="hidden" name="key_id" value="<?= h((string) $keyRecord['id']) ?>">
+<button>Schlüssel anzeigen</button></form>
+<?php endif ?>
+<?php if ($keyRecord['status'] === 'active' && $canManageLicenses): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="revoke_license_key">
+<input type="hidden" name="pool_id" value="<?= h((string) $pool['id']) ?>">
+<input type="hidden" name="key_id" value="<?= h((string) $keyRecord['id']) ?>">
+<label><input type="checkbox" name="confirm_revoke" value="1" required> Widerruf bestätigen</label>
+<button>Widerrufen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageLicenses && $pool['status'] !== 'archived'): ?>
+<form method="post" action="/?lizenzen=1" autocomplete="off">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="store_license_key">
+<input type="hidden" name="pool_id" value="<?= h((string) $pool['id']) ?>">
+<label>Lizenzschlüssel <input type="password" name="license_key" maxlength="4096" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+<button>Verschlüsselt speichern</button></form>
+<?php endif ?></details>
+<?php endif ?>
+<?php if ($canManageLicenses): ?>
+<?php if ($pool['status'] !== 'archived'): ?>
+<details><summary>Bearbeiten</summary>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_pool">
+<input type="hidden" name="pool_id" value="<?= h((string) $pool['id']) ?>">
+<label>Produkt <select name="product_id" required><?php foreach ($licenseProductRows as $product): ?>
+<option value="<?= h((string) $product['id']) ?>" <?= (int) $product['id'] === (int) $pool['product_id'] ? 'selected' : '' ?>>
+<?= h($product['name'] . ($product['publisher'] !== '' ? ' – ' . $product['publisher'] : '')) ?></option>
+<?php endforeach ?></select></label>
+<label>Lizenzmodell <select name="license_model" required>
+<?php foreach (licenseModelLabels() as $model => $label): ?>
+<option value="<?= h($model) ?>" <?= $pool['license_model'] === $model ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<label>Gekaufte Platzzahl (bei Standortlizenz leer lassen)
+<input name="purchased_quantity" inputmode="numeric" pattern="[1-9][0-9]{0,8}" value="<?= h($pool['purchased_quantity'] === null ? '' : (string) $pool['purchased_quantity']) ?>"></label>
+<label>Lieferant <input name="supplier" maxlength="150" value="<?= h($pool['supplier']) ?>"></label>
+<label>Kaufdatum <input type="date" name="purchase_date" value="<?= h($pool['purchase_date'] ?? '') ?>"></label>
+<label>Kaufpreis <input name="purchase_price" inputmode="decimal" value="<?= h($pool['purchase_price'] ?? '') ?>"></label>
+<label>Vertragsreferenz <input name="contract_reference" maxlength="100" value="<?= h($pool['contract_reference']) ?>"></label>
+<label>Notizen <textarea name="license_notes" maxlength="2000"><?= h($pool['notes']) ?></textarea></label>
+<label>Status <select name="status"><option value="active" <?= $pool['status'] === 'active' ? 'selected' : '' ?>>Aktiv</option>
+<option value="disabled" <?= $pool['status'] === 'disabled' ? 'selected' : '' ?>>Stillgelegt</option></select></label>
+<button>Lizenzbestand speichern</button></form></details>
+<?php endif ?>
+<?php if ($pool['status'] !== 'archived'): ?>
+<details><summary>Laufzeit ergänzen</summary><form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="append_license_period">
+<input type="hidden" name="pool_id" value="<?= h((string) $pool['id']) ?>">
+<label>Gültig ab <input type="date" name="valid_from" required></label>
+<label>Ablaufdatum <input type="date" name="expires_on"></label>
+<label>Verlängerung <select name="renewal_cycle"><option value="manual">Manuell</option><option value="monthly">Monatlich</option>
+<option value="annual">Jährlich</option><option value="other">Sonstiger Rhythmus</option></select></label>
+<button>Laufzeit ergänzen</button></form></details>
+<form method="post" action="/?lizenzen=1" class="delete-setting">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="archive_license_pool">
+<input type="hidden" name="pool_id" value="<?= h((string) $pool['id']) ?>">
+<label><input type="checkbox" name="confirm_archive" value="1" required> Archivieren bestätigen</label><button>Archivieren</button></form>
+<?php endif ?>
+<?php endif ?></td></tr>
+<?php endforeach ?></tbody></table></div><?php endif ?>
+<?php if ($canManageLicenses): ?>
+<h3>Lizenzbestand erfassen</h3>
+<?php $activeProducts = array_values(array_filter($licenseProductRows, static fn (array $product): bool => (bool) $product['active'])); ?>
+<?php if ($activeProducts === []): ?><p>Lege zuerst ein aktives Softwareprodukt an.</p>
+<?php else: ?><form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_pool">
+<label>Softwareprodukt <select name="product_id" required><?php foreach ($activeProducts as $product): ?>
+<option value="<?= h((string) $product['id']) ?>"><?= h($product['name'] . ($product['publisher'] !== '' ? ' – ' . $product['publisher'] : '')) ?></option>
+<?php endforeach ?></select></label>
+<label>Lizenzmodell <select name="license_model" required><?php foreach (licenseModelLabels() as $model => $label): ?>
+<option value="<?= h($model) ?>"><?= h($label) ?></option><?php endforeach ?></select></label>
+<label>Gekaufte Platzzahl (bei Standortlizenz leer lassen)
+<input name="purchased_quantity" inputmode="numeric" pattern="[1-9][0-9]{0,8}"></label>
+<label>Lieferant <input name="supplier" maxlength="150"></label>
+<label>Kaufdatum <input type="date" name="purchase_date"></label>
+<label>Kaufpreis <input name="purchase_price" inputmode="decimal"></label>
+<label>Vertragsreferenz <input name="contract_reference" maxlength="100"></label>
+<label>Notizen <textarea name="license_notes" maxlength="2000"></textarea></label>
+<label>Status <select name="status"><option value="active">Aktiv</option><option value="disabled">Stillgelegt</option></select></label>
+<button>Lizenzbestand erfassen</button></form><?php endif ?>
+<h3>Softwareprodukte</h3>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_product">
+<label>Produktname <input name="product_name" maxlength="150" required></label>
+<label>Herausgeber <input name="publisher" maxlength="150"></label>
+<label>Notizen <textarea name="product_notes" maxlength="2000"></textarea></label>
+<label><input type="checkbox" name="active" value="1" checked> Aktiv</label><button>Produkt anlegen</button></form>
+<?php endif ?>
+<div class="table-wrap"><table><thead><tr><th>Produkt</th><th>Herausgeber</th><th>Status</th>
+<?php if ($canManageLicenses): ?><th>Verwaltung</th><?php endif ?></tr></thead><tbody>
+<?php foreach ($licenseProductRows as $product): ?>
+<tr><td><?= h($product['name']) ?></td><td><?= h($product['publisher']) ?></td><td><?= $product['active'] ? 'Aktiv' : 'Inaktiv' ?></td>
+<?php if ($canManageLicenses): ?><td><details><summary>Bearbeiten</summary><form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_product">
+<input type="hidden" name="product_id" value="<?= h((string) $product['id']) ?>">
+<label>Produktname <input name="product_name" maxlength="150" value="<?= h($product['name']) ?>" required></label>
+<label>Herausgeber <input name="publisher" maxlength="150" value="<?= h($product['publisher']) ?>"></label>
+<label>Notizen <textarea name="product_notes" maxlength="2000"><?= h($product['notes']) ?></textarea></label>
+<label><input type="checkbox" name="active" value="1" <?= $product['active'] ? 'checked' : '' ?>> Aktiv</label><button>Produkt speichern</button>
+</form></details></td><?php endif ?></tr>
+<?php endforeach ?></tbody></table></div>
+<?php endif ?>
 <?php endif ?>
 <?php if (isset($_GET['profil'])): ?>
 <h2>Profileinstellungen</h2>
@@ -846,6 +1615,7 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <?php if ($user['can_manage_users'] && isset($_GET['konten'])): ?>
 <h2>Benutzerkonten</h2>
 <?php if (isset($_GET['erstellt'])): ?><p role="status">Benutzerkonto angelegt.</p><?php endif ?>
+<?php if (isset($_GET['deaktiviert'])): ?><p role="status">Benutzerkonto deaktiviert; Berechtigungen entzogen und Sitzungen ungültig gemacht.</p><?php endif ?>
 <form method="post" action="/?konten=1">
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="create_user">
 <label>Benutzername <input name="new_username" maxlength="100" required autocomplete="off"></label>
@@ -853,9 +1623,24 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <label>Passwort wiederholen <input type="password" name="confirm_password" required autocomplete="new-password"></label>
 <label><input type="checkbox" name="can_manage_users" value="1"> Benutzerkonten anlegen (Administration)</label>
 <label><input type="checkbox" name="can_manage_inventory_settings" value="1"> Inventareinstellungen verwalten</label>
+<?php if ($inventoryAccessPermissionsAvailable): ?>
+<label><input type="checkbox" name="can_read_inventory" value="1"> Geräteübersicht und Gerätedetails ansehen</label>
+<label><input type="checkbox" name="can_edit_inventory" value="1"> Geräte anlegen und bearbeiten (schließt Leserecht ein)</label>
+<?php endif ?>
+<?php if ($licensePermissionsAvailable): ?>
+<label><input type="checkbox" name="can_manage_licenses" value="1"> Lizenzbestände verwalten</label>
+<label><input type="checkbox" name="can_view_license_keys" value="1"> Lizenzschlüssel im Klartext ansehen</label>
+<p>Die Klartextanzeige benötigt dieses separate Recht und eine abgeschlossene 2FA. Administratoren erhalten die Rechte nicht automatisch.</p>
+<?php endif ?>
 <label>2FA-Profil <select name="two_factor_profile"><option value="it_team">IT-Team</option><option value="read_only">Lesend</option></select></label>
-<p>Alle Konten dürfen Geräte verwalten. Passwörter müssen 12 bis 72 Bytes lang sein.</p>
+<p>Neue Konten erhalten standardmäßig weder Inventarzugriff noch Lizenzrechte. Passwörter müssen 12 bis 72 Bytes lang sein.</p>
 <button>Benutzerkonto anlegen</button></form>
+<?php if (!$inventoryAccessPermissionsAvailable): ?>
+<p class="error">Inventarberechtigungen sind nicht eingerichtet. Neue Konten erhalten keinen Inventarzugriff; Rechte können erst nach der Migration vergeben werden.</p>
+<?php endif ?>
+<?php if (!$licensePermissionsAvailable): ?>
+<p class="error">Lizenzberechtigungen sind nicht eingerichtet. Rechte können erst nach der vorgesehenen Migration vergeben werden.</p>
+<?php endif ?>
 <?php if ($adminCountWithTwoFactor < 2): ?><p class="error">Für die Produktivfreigabe sind mindestens zwei aktive persönliche Administratorkonten mit 2FA erforderlich.</p><?php endif ?>
 <h3>2FA-Pflicht nach Profil</h3><p>Profile vergeben keine fachlichen Rechte. Für Administratoren ist 2FA immer verpflichtend. Neue Pflichten gelten bei der nächsten Anmeldung.</p>
 <?php foreach ($profiles as $profile): ?><form method="post">
@@ -863,7 +1648,10 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <input type="hidden" name="two_factor_profile" value="<?= h($profile['profile']) ?>">
 <label><input type="checkbox" name="required" value="1" <?= $profile['required'] ? 'checked' : '' ?>> <?= $profile['profile'] === 'it_team' ? 'IT-Team' : 'Lesend' ?>: 2FA verpflichtend</label>
 <button>Pflicht speichern</button></form><?php endforeach ?>
-<table><thead><tr><th>Benutzername</th><th>Administration</th><th>Inventareinstellungen</th><th>2FA-Profil und Status</th><th>Status</th></tr></thead><tbody>
+<table><thead><tr><th>Benutzername</th><th>Administration</th><th>Inventareinstellungen</th>
+<?php if ($inventoryAccessPermissionsAvailable): ?><th>Inventarzugriff</th><?php endif ?>
+<?php if ($licensePermissionsAvailable): ?><th>Lizenzrechte</th><?php endif ?>
+<th>2FA-Profil und Status</th><th>Status</th></tr></thead><tbody>
 <?php foreach ($accounts as $account): ?><tr><td><?= h($account['username']) ?></td>
 <td><?= $account['can_manage_users'] ? 'Ja' : 'Nein' ?></td><td>
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_inventory_settings_permission">
@@ -871,6 +1659,19 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <label><input type="checkbox" name="can_manage_inventory_settings" value="1" <?= $account['can_manage_inventory_settings'] ? 'checked' : '' ?>> Separates Recht</label>
 <?php if ($account['can_manage_users']): ?><p>Administration hat unabhängig davon Zugriff.</p><?php endif ?>
 <button>Recht speichern</button></form></td>
+<?php if ($inventoryAccessPermissionsAvailable): ?><td><form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_inventory_access_permissions">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label><input type="checkbox" name="can_read_inventory" value="1" <?= $account['can_read_inventory'] ? 'checked' : '' ?>> Leserecht</label>
+<label><input type="checkbox" name="can_edit_inventory" value="1" <?= $account['can_edit_inventory'] ? 'checked' : '' ?>> Änderungsrecht</label>
+<button>Recht speichern</button></form></td><?php endif ?>
+<?php if ($licensePermissionsAvailable): ?><td><form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_license_permissions">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label><input type="checkbox" name="can_manage_licenses" value="1" <?= $account['can_manage_licenses'] ? 'checked' : '' ?>> Bestände verwalten</label>
+<label><input type="checkbox" name="can_view_license_keys" value="1" <?= $account['can_view_license_keys'] ? 'checked' : '' ?>> Schlüssel im Klartext anzeigen</label>
+<p>Klartextanzeige erfordert abgeschlossene 2FA; Administration gewährt kein automatisches Schlüsselrecht.</p>
+<button>Rechte speichern</button></form></td><?php endif ?>
 <td><form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_two_factor_profile">
 <input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
 <label>2FA-Profil <select name="two_factor_profile"><option value="it_team" <?= $account['two_factor_profile'] === 'it_team' ? 'selected' : '' ?>>IT-Team</option>
@@ -880,7 +1681,14 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="reset_two_factor">
 <input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>"><label><input type="checkbox" name="identity_checked" value="1" required> Identität persönlich geprüft</label>
 <button>2FA zurücksetzen</button></form><?php endif ?></td>
-<td><?= $account['active'] ? 'Aktiv' : 'Inaktiv' ?></td></tr><?php endforeach ?>
+<td><?= $account['active'] ? 'Aktiv' : 'Inaktiv' ?>
+<?php if ($account['active'] && (int) $account['id'] !== (int) $user['id']): ?>
+<form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="deactivate_user">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label><input type="checkbox" name="confirm_deactivation" value="1" required> Konto deaktivieren und Rechte entziehen</label>
+<button>Deaktivieren</button></form>
+<?php endif ?></td></tr><?php endforeach ?>
 </tbody></table>
 <?php endif ?>
 <?php if (isset($_GET['protokoll']) && $user['can_manage_users']): ?>
@@ -1008,7 +1816,48 @@ Passwörter, Codes und Schlüssel werden nicht angezeigt.</p>
 <p>Verwendete Einträge können nicht gelöscht werden. Änderungen an Kürzeln ändern bestehende Inventarnummern nicht.</p>
 <?php endif ?>
 <?php endif ?>
-<?php if ($device || isset($_GET['neu'])): ?>
+<?php if ($device && !$canEditInventory): ?>
+<h2>Gerätedetails</h2>
+<?php
+$deviceDetailFields = [
+    'Inventarnummer' => 'inventory_number',
+    'Bereich / Raum' => 'display_area',
+    'Typ' => 'type_name',
+    'Gruppe' => 'group_name',
+    'Kategorie' => 'category_name',
+    'Status' => 'status_name',
+    'Zusätzliche Bezeichnung' => 'designation',
+    'Produktname' => 'product_name',
+    'Seriennummer' => 'serial_number',
+    'Modell' => 'model',
+    'Hersteller' => 'manufacturer',
+    'Standort' => 'display_location',
+    'Kaufdatum' => 'purchase_date',
+    'Kaufpreis' => 'purchase_price',
+    'Grafikkarte' => 'graphics_card',
+    'Prozessor' => 'processor',
+    'Speicher' => 'storage_capacity',
+    'RAM' => 'ram',
+    'OS' => 'operating_system',
+    'Bemerkung' => 'notes',
+    'Zustand' => 'display_condition',
+];
+?>
+<dl>
+<?php foreach ($deviceDetailFields as $label => $key):
+    $value = (string) ($device[$key] ?? '');
+    if ($key === 'category_name' && $value === '') {
+        $value = (string) $device['category'];
+    }
+    if ($key === 'purchase_price' && $value !== '') {
+        $value = str_replace('.', ',', $value);
+    }
+?>
+<dt><?= h($label) ?></dt><dd><?= h($value === '' ? '–' : $value) ?></dd>
+<?php endforeach ?>
+</dl>
+<a class="button" href="/?geraete=1">Zur Geräteübersicht</a>
+<?php elseif ($device || isset($_GET['neu'])): ?>
 <h2><?= $device ? 'Gerät bearbeiten' : 'Gerät anlegen' ?></h2>
 <p><?= !$device && !$plannedDeviceFieldsAvailable
         ? 'Die geplante automatische Nummernvergabe ist nach der erforderlichen Migration verfügbar.'
@@ -1167,6 +2016,17 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?php endif ?>
 <button>Speichern</button></form>
 <?php endif ?>
+<?php if ($device && $licenseCatalogAvailable && $licenseDeviceAssignmentsAvailable): ?>
+<h3>Zugeordnete Lizenzbestände</h3>
+<?php if ($deviceLicenseRows === []): ?><p>Keine Lizenzbestände zugeordnet.</p><?php else: ?>
+<ul><?php foreach ($deviceLicenseRows as $deviceLicense): ?>
+<li><?= h($deviceLicense['product_name']
+    . ($deviceLicense['publisher'] !== '' ? ' – ' . $deviceLicense['publisher'] : '')) ?>
+(<?= h(licenseModelLabels()[$deviceLicense['license_model']]) ?>,
+<?= h(licenseStatusLabels()[$deviceLicense['status']]) ?>)</li>
+<?php endforeach ?></ul><?php endif ?>
+<a href="/?lizenzen=1">Zur Lizenzübersicht</a>
+<?php endif ?>
 <?php if ($showInventory): ?>
 <?php $overviewFields = [
     'Bereich / Raum' => 'area_name', 'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
@@ -1219,6 +2079,7 @@ Einträge werden einzeln erledigt. Zeiten sind in UTC angegeben.</p>
 <?php endif ?></td><td>
 <?php if ($labelRow['relabeled_at'] !== null): ?>Erledigt am <?= h($labelRow['relabeled_at']) ?>
 <?php elseif ($labelRow['device_id'] === null): ?>Offen – Gerät gelöscht, keine Etikettierung möglich
+<?php elseif (!$canEditInventory): ?>Offen – Änderungsrecht erforderlich
 <?php else: ?><form method="post" action="/?etiketten=1">
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="complete_inventory_label">
 <input type="hidden" name="expansion_id" value="<?= (int) $labelRow['expansion_id'] ?>">

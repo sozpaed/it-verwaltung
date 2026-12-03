@@ -19,6 +19,7 @@ const AUDIT_EVENT_TYPES = [
     'two_factor_required_changed',
     'password_changed',
     'user_created',
+    'user_deactivated',
     'permission_changed',
     'inventory_setting_created',
     'inventory_setting_updated',
@@ -32,6 +33,19 @@ const AUDIT_EVENT_TYPES = [
     'device_updated',
     'device_handover_created',
     'device_handover_returned',
+    'license_product_created',
+    'license_product_updated',
+    'license_pool_created',
+    'license_pool_updated',
+    'license_period_added',
+    'license_pool_archived',
+    'license_key_stored',
+    'license_key_revoked',
+    'license_key_viewed',
+    'license_device_assigned',
+    'license_device_unassigned',
+    'license_user_assigned',
+    'license_user_unassigned',
 ];
 
 function auditKey(): string

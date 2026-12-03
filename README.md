@@ -70,7 +70,12 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
   die Tabelle, läuft der bisherige Prototyp mit einem Hinweis weiter; die
   spätere Positionserweiterung darf dann nicht aktiviert werden. Direkte
   Datenbankänderungen und ältere Anwendungsversionen umgehen diese Sperre.
-- Konten mit Inventarzugriff können Geräte anlegen und bearbeiten.
+- Konten mit Inventar-Änderungsrecht können Geräte anlegen und bearbeiten.
+- Das Inventar-Leserecht erlaubt Geräteübersicht, Suche und Gerätedetails.
+  Das Änderungsrecht umfasst zusätzlich Geräteanlage, Bearbeitung und das
+  Erledigen von Etiketteneinträgen; es schließt das Leserecht ein. Neue Konten
+  erhalten standardmäßig keinen Inventarzugriff. Auch Administratoren benötigen
+  eine ausdrücklich vergebene Inventarberechtigung.
 - Ausgabe, Rücknahme und Ausgabeverlauf sind für Version 1 ausgeblendet und
   serverseitig gesperrt. Vorhandene Ausgabedaten und Rechte bleiben unverändert
   gespeichert; das Ausgaberecht kann nicht neu vergeben werden. Eine spätere
@@ -78,9 +83,18 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
 - Administratorkonten können im Browser weitere Konten anlegen und dabei
   Administrator- und Inventareinstellungsrecht separat vergeben.
   Das Inventareinstellungsrecht kann auch bei bestehenden Konten angepasst
-  werden; Administratorkonten haben unabhängig davon Zugang.
-  Neben dem 2FA-Profil können andere Kontoeigenschaften noch nicht im Browser
-  geändert und Konten noch nicht gelöscht werden.
+  werden; Administratoren haben unabhängig davon Zugang. Inventar-Lese- und
+  Änderungsrechte lassen sich ebenfalls vergeben.
+  Nach Einrichtung der Lizenzberechtigungen können Administratoren das Recht
+  zur Lizenzverwaltung und das Klartext-Anzeigerecht für Lizenzschlüssel
+  getrennt vergeben. Auch Administratoren erhalten diese Rechte nicht
+  automatisch; für eine spätere Schlüsselanzeige ist eine abgeschlossene 2FA
+  erforderlich. Die Lizenzübersicht ist auf Konten mit Inventar-Leserecht
+  begrenzt; Änderungen benötigen zusätzlich das Lizenzverwaltungsrecht.
+  Aktive Administratorkonten können andere Konten deaktivieren; dabei werden
+  alle derzeitigen Rechte entzogen und bestehende Sitzungen ungültig gemacht.
+  Das eigene Konto kann nicht deaktiviert werden. Reaktivierung und endgültige
+  Kontolöschung sind noch nicht verfügbar.
 - Über das Profilmenü oben rechts können angemeldete Benutzer ihr Passwort
   unter Angabe des bisherigen Passworts ändern oder sich abmelden. Nach einer
   Passwortänderung werden andere Sitzungen beim nächsten Aufruf abgemeldet.
@@ -95,8 +109,8 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
 
 Nicht enthalten sind unter anderem eine Verbindung zur Schulverwaltung,
 Tickets, Netzwerkscan, Lösch- und Aufbewahrungskonzept, Protokollierung von
-allgemeinen Änderungen, umfassende Bearbeitung bestehender Benutzerkonten und
-ein geprüftes Betriebskonzept. Vor einem produktiven Einsatz sind Sicherheit,
+allgemeinen Änderungen, vollständige Kontenverwaltung und ein geprüftes
+Betriebskonzept. Vor einem produktiven Einsatz sind Sicherheit,
 Datenschutz, Berechtigungen und Datensicherung gesondert zu prüfen.
 
 ## Voraussetzungen und Einrichtung
@@ -204,6 +218,158 @@ vor einem erneuten Versuch prüfen. Bei Neuinstallationen sind die Strukturen
 bereits enthalten. Der Zugriff auf die Inventareinstellungen ist für
 Administratoren oder Konten mit dem entsprechenden separaten Recht möglich.
 
+### Inventarzugriff für Benutzerkonten
+
+Bei einer bereits eingerichteten Datenbank vor der Nutzung der
+Inventarverwaltung die Daten sichern, die Anwendung und alle weiteren Schreiber
+stoppen und die Berechtigungsmigration einmalig ausführen:
+
+```powershell
+php bin\migrate-inventory-access-permissions.php --wartungsmodus-bestaetigt
+```
+
+Bestehende Konten erhalten aus Sicherheitsgründen zunächst weder Lese- noch
+Änderungsrecht. Aktive Administratorkonten vergeben beide Rechte in der
+Benutzerverwaltung einzeln; das Änderungsrecht schließt das Leserecht ein.
+Ohne Migration ist der Inventarzugriff serverseitig gesperrt. Neue
+Installationen enthalten die Berechtigungsspalten bereits und benötigen diese
+Migration nicht.
+
+### Lizenzberechtigungen
+
+Für bestehende Datenbanken nach Sicherung und Stilllegen der Anwendung sowie
+aller weiteren Schreiber die beiden Lizenzrechte ergänzen:
+
+```powershell
+php bin\migrate-license-permissions.php --wartungsmodus-bestaetigt
+```
+
+Bestehende Konten erhalten weder Lizenzverwaltungs- noch
+Lizenzschlüssel-Anzeigerecht. Administratoren vergeben die Rechte getrennt in
+der Benutzerverwaltung. Die Migration ändert keine Lizenzdaten.
+
+### Lizenzkatalog
+
+Für eine bestehende Datenbank nach Sicherung und im Wartungsmodus die
+Lizenzberechtigungen zuerst einrichten. Danach die Anwendung und alle weiteren
+Datenbankschreiber stoppen und die Tabellenmigration ausführen:
+
+```powershell
+php bin\migrate-license-catalog.php --wartungsmodus-bestaetigt
+```
+
+Die Migration prüft, ob die Lizenzberechtigungen bereits vorhanden sind, und
+legt Tabellen für Softwareprodukte, Lizenzbestände und Laufzeiten an. Sie
+verändert keine Geräte, Benutzer oder vorhandenen Lizenzdaten. Die Migration
+ist nicht wiederholbar; nach einem Fehler mit Teilschema den Datenbankzustand
+prüfen, bevor ein weiterer Versuch erfolgt. Neue Datenbanken enthalten die
+Tabellen bereits im initialen Schema.
+
+Die Lizenzübersicht zeigt Metadaten nur Benutzern mit Inventar-Leserecht.
+Änderungen sind aktiven Konten mit separat vergebenem Lizenzverwaltungsrecht
+vorbehalten und werden im Sicherheitsprotokoll festgehalten. Lizenzschlüssel
+werden im nächsten Abschnitt behandelt. Geplante und abgelaufene Laufzeiten werden in der Übersicht aus
+dem jeweils neuesten Zeitraum abgeleitet; Benachrichtigungen oder
+Dashboard-Erinnerungen sind noch nicht enthalten.
+
+### Geräte-Lizenzzuordnungen
+
+Neue Datenbanken enthalten die Zuordnungstabelle bereits. Bei bestehenden
+Datenbanken zuerst Lizenzberechtigungen und Katalog migrieren, eine Sicherung
+erstellen und die Anwendung sowie alle weiteren Datenbankschreiber stoppen.
+Danach einmalig ausführen:
+
+```powershell
+php bin\migrate-license-device-assignments.php --wartungsmodus-bestaetigt
+```
+
+Die additive Migration erstellt die Tabelle ohne bestehende Daten zu ändern.
+Sie verweigert einen erneuten Aufruf; nach einem Fehler den Tabellenzustand
+prüfen, bevor sie erneut ausgeführt wird. Ohne Migration bleibt der
+Lizenzkatalog nutzbar, Gerätezuordnungen stehen noch nicht zur Verfügung.
+
+Geräte- und Standortlizenzen werden hier unterstützt; Installations- und
+Concurrent-Lizenzen folgen später. Inventar-Leseberechtigte
+sehen Zuordnungen in Lizenzübersicht und Gerätedetails. Für Änderungen sind
+zusätzlich Lizenzverwaltungsrechte nötig. Je Gerät und Bestand ist eine aktive
+Zuordnung möglich. Die Lizenzsuche findet aktive Gerätezuordnungen anhand von
+Inventarnummer oder Bezeichnung; entfernte Zuordnungen werden nicht gefunden.
+Bei Gerätelizenzen wird eine überschrittene Platzzahl
+vorher angezeigt und muss bestätigt werden; bei Änderungen während der
+Bestätigung erfolgt eine erneute Prüfung. Standortlizenzen haben keine
+begrenzte Platzzahl. Stillgelegten und archivierten Beständen können keine
+Geräte neu zugeordnet werden; bestehende Zuordnungen können entfernt werden.
+Geplante oder abgelaufene Laufzeiten allein verhindern die Zuordnung derzeit
+nicht. Entfernte Zuordnungen bleiben mit Zeitpunkt und Benutzer historisiert;
+Änderungen werden auch im Sicherheitsprotokoll festgehalten. Produkt oder
+Lizenzmodell lassen sich erst nach Entfernen aller aktiven Gerätezuordnungen
+ändern. Werden gekaufte Plätze nachträglich verringert, zeigt die Übersicht
+eine daraus entstehende Überschreitung an.
+
+Die Tabelle verweist auf Geräte und verhindert deren direkte Datenbanklöschung.
+Ein späterer Löschablauf muss die Aufhebung der Zuordnungen und den Umgang mit
+der Historie berücksichtigen; Geräte nicht direkt in der Datenbank löschen.
+
+### Benutzer-Lizenzzuordnungen
+
+Neue Datenbanken enthalten die Zuordnungstabelle bereits. Bei bestehenden
+Datenbanken zuerst Lizenzberechtigungen und Katalog migrieren, eine Sicherung
+erstellen und die Anwendung sowie alle weiteren Schreiber stoppen:
+
+```powershell
+php bin\migrate-license-user-assignments.php --wartungsmodus-bestaetigt
+```
+
+Die additive Migration legt eine Tabelle an und verweigert eine Wiederholung.
+Nach einem Fehler den Tabellenzustand prüfen. Ohne Migration bleibt der
+Lizenzkatalog nutzbar; Benutzerzuordnungen sind noch nicht verfügbar.
+
+Für benutzergebundene Lizenzen werden schulische Anmeldenamen unabhängig von
+Anwendungskonten gespeichert. Groß- und Kleinschreibung werden beim Vergleich
+ignoriert; Akzente bleiben unterscheidbar. Aktive Zuordnungen sind suchbar,
+zählen als Plätze und dürfen je Bestand nicht doppelt vorkommen. Vor einer
+Überschreitung ist eine Bestätigung erforderlich; bei geänderter Platzzahl
+oder Belegung wird erneut gewarnt. Stillgelegten und archivierten Beständen
+können keine Benutzerkennungen neu zugeordnet werden. Entfernen bleibt möglich;
+die Kennung und der Vorgang bleiben in der Historie erhalten. Änderungen werden
+ohne Kennung im Sicherheitsprotokoll erfasst. Produkt und Lizenzmodell lassen
+sich mit aktiven Zuordnungen nicht ändern.
+
+Inventar-Leseberechtigte sehen die Kennungen; Änderungen erfordern zusätzlich
+das Lizenzverwaltungsrecht. Kennungen können personenbezogen sein. Ein
+freigegebenes Lösch- und Aufbewahrungskonzept für diese Historie fehlt noch;
+bis zur Produktivfreigabe nur synthetische Testdaten verwenden.
+
+### Lizenzschlüssel
+
+Neue Datenbanken enthalten die Schlüsseltabelle bereits. Bei einer bestehenden
+Datenbank zuerst den Lizenzkatalog migrieren, dann Anwendung und weitere
+Datenbankschreiber stoppen und die additive Migration ausführen:
+
+```powershell
+php bin\migrate-license-key-storage.php --wartungsmodus-bestaetigt
+```
+
+Zum Speichern und Anzeigen müssen `ITDOKU_LICENSE_KEY_ACTIVE_VERSION` und das
+passende `ITDOKU_LICENSE_KEY_V<n>` als zugriffsbeschränkte Umgebungsvariablen
+beziehungsweise Hosting-Secrets gesetzt sein. Der aktive Schlüssel muss 32
+Bytes (64 Hex-Zeichen) enthalten. Alte Schlüsselversionen müssen verfügbar
+bleiben, solange Datensätze mit dieser Version noch entschlüsselt werden
+müssen. Ohne gültige Konfiguration werden Speicherung und Anzeige mit einem
+Fehler abgebrochen.
+
+Für **lokale Tests ausschließlich mit synthetischen Daten** kann alternativ
+die unten beschriebene Test-Schlüsseldatei gewählt werden. Sie ist keine
+freigegebene Lösung für echte Schlüssel oder einen Hostingbetrieb.
+
+Schlüssel werden mit AES-256-GCM verschlüsselt; der Authentifizierungskontext
+bindet sie an ihren Datensatz und Lizenzbestand. Der Schlüsselwert liegt in der
+Datenbank nur als Chiffretext mit Versionsnummer. Lizenzmanager dürfen Schlüssel hinzufügen und
+widerrufen; Klartext wird separat nur mit Schlüsselanzeigerecht, Inventar-
+Leserecht und abgeschlossener 2FA über eine nicht zwischenspeicherbare
+Textantwort ausgegeben. Erfolgreiche Anzeige, Speicherung und Widerruf werden
+ohne Schlüsselwerte protokolliert. Widerruf löscht den Datensatz nicht.
+
 Vor der Bereitstellung der erweiterten Gerätefelder bestehende Daten sichern
 und die additive Migration einmalig ausführen:
 
@@ -230,8 +396,8 @@ die Schemaänderung unmittelbar aus; nach einem Fehler den Zustand prüfen.
 ## Benutzerkonten
 
 Das Administratorkonto darf weitere Konten unter **Benutzerkonten** anlegen.
-Bei bestehenden Konten kann das Recht für die
-Inventareinstellungen und das 2FA-Profil geändert werden; weitere
+Bei bestehenden Konten können Inventar-Lese- und Änderungsrechte, das Recht
+für die Inventareinstellungen und das 2FA-Profil geändert werden; weitere
 Kontoeigenschaften noch nicht.
 Benutzernamen dürfen Buchstaben, Ziffern, Punkt, Unterstrich und
 Bindestrich enthalten. Passwörter benötigen 12 bis 72 Bytes. Zugangsdaten nicht
@@ -290,10 +456,31 @@ php tests\inventory.php
 php tests\users.php
 php tests\setup.php
 php tests\totp.php
+php tests\license-secrets.php
+php tests\license-secret-file.php
+php tests\licenses.php
+php tests\license-catalog.php
 php tests\inventory-number.php
 ```
 
 Der TOTP-Test prüft Berechnungen, Verschlüsselung und Schlüsseldatei.
+`tests\license-secrets.php` prüft die vorbereitete Verschlüsselung von
+Lizenzschlüsseln; `tests\license-secret-file.php` prüft die Dateiquelle in
+einer temporären isolierten Testkopie. `tests\licenses.php` prüft die Validierung von
+Produkt-, Bestands- und Laufzeitangaben. `tests\license-catalog.php` prüft
+verschlüsselte Speicherung, berechtigte Klartextanzeige, Widerruf, Suche,
+Laufzeitverlauf, Berechtigungen und Archivierung in einer Transaktion. Es
+benötigt die ausgeführten Lizenzberechtigungs-, Katalog- und
+Schlüsseltabellenmigrationen. Bei vorhandener Zuordnungstabelle prüft es auch
+die Gerätesuche.
+Die Tests `tests\license-device-assignments.php` und
+`tests\license-device-race.php` benötigen ein initialisiertes Schema und die
+separat bereitgestellte Testdatenbank wie unten beschrieben. Sie prüfen
+Gerätezuordnungen, Warnungen und gleichzeitige Zugriffe; der Paralleltest
+legt kurzzeitig eigene synthetische Daten an und entfernt sie anschließend.
+`tests\license-user-assignments.php` prüft Benutzerzuordnungen transaktional;
+`php tests\license-device-race.php --user` prüft parallele Benutzerzuordnungen
+in derselben isolierten Testdatenbank.
 Der Inventarnummerntest prüft die vorbereiteten Format- und Vergaberegeln
 unabhängig von der Datenbank.
 Zusätzliche Datenbanktests in `tests\two-factor.php` und `tests\audit.php`
@@ -365,6 +552,12 @@ standardmäßig Port 8000; ein anderer Port kann mit `ITDOKU_2FA_TEST_PORT`
 angegeben werden, wenn die lokale Portprüfung ausschließlich in der
 Testkopie entsprechend angepasst wird. Diese Tests nicht gegen die
 Entwicklungsdatenbank oder mit echten Zugangsdaten ausführen.
+Den HTTP-Test aus der Testkopie ausführen, damit direkte Datenbankzugriffe
+denselben Audit-Schlüssel wie der Testserver verwenden. Für die
+Lizenzschlüsseltests benötigt der Testserver zusätzlich eine eigene,
+zufällig erzeugte Testkonfiguration für `ITDOKU_LICENSE_KEY_ACTIVE_VERSION`
+und `ITDOKU_LICENSE_KEY_V1`. Der Test prüft Speicherung, Zugriffsschutz,
+Antwort-Header, Widerruf und Protokollierung über HTTP.
 Die Tests `tests\inventory-expansion.php`, `tests\inventory-expansion-commit.php`
 und `tests\inventory-lock.php` benötigen ein initialisiertes Schema und ein
 leeres Inventar in der isolierten Testdatenbank. Der Commit-Test benötigt
@@ -394,6 +587,52 @@ ist noch nicht implementiert; eine vorhandene Schlüsseldatei daher nicht
 einfach austauschen. `storage` ist von Git ausgeschlossen. Vor einem
 Produktivbetrieb sind ein geeignetes Hosting-Secret, Zugriffsrechte, Sicherung
 und Wiederherstellung praktisch zu prüfen.
+
+### Verschlüsselung und Schlüsselkonfiguration
+
+AES-256-GCM ist für die Speicherung von Lizenzschlüsseln implementiert. Das
+Verschlüsselungsmaterial wird nicht in der Datenbank oder im Repository
+gespeichert: Die Verschlüsselungsfunktion liest eine aktive Schlüsselversion
+aus `ITDOKU_LICENSE_KEY_ACTIVE_VERSION` und den passenden
+32-Byte-Schlüssel als 64-stellige Hex-Zeichenfolge aus
+`ITDOKU_LICENSE_KEY_V<n>`, zum Beispiel Version `1` aus
+`ITDOKU_LICENSE_KEY_V1`. Diese Werte müssen als zugriffsgeschützte
+Umgebungsvariablen beziehungsweise Hosting-Secrets bereitgestellt werden. Ohne
+gültigen aktiven Schlüssel schlagen Speicherung und Anzeige ausdrücklich fehl.
+Rotation und Wiederherstellung sind noch nicht automatisiert. Schlüssel
+niemals in Git, Datenbank-Konfiguration, Protokolle oder Sammel-Exporte
+schreiben.
+
+#### Testweise Schlüsseldatei
+
+Für lokale Tests mit ausschließlich synthetischen Lizenzdaten kann im
+zurückgegebenen Array der lokalen `config.php` zusätzlich
+`'LICENSE_KEY_SOURCE' => 'test_file'` gesetzt werden. Dann liest die Anwendung
+statt der Umgebungsvariablen `storage/license-keys-test.json` außerhalb von
+`public`. Die Auswahl ist ausdrücklich: Bei fehlender oder fehlerhafter Datei
+erfolgt kein Rückfall auf Umgebungsvariablen. Ohne diese Einstellung bleibt das
+bisherige Verhalten unverändert. Die Testquelle ist auf PHP-CLI und den
+lokalen PHP-Entwicklungsserver beschränkt.
+
+Beispiel für **Testdaten**, nicht für echte Schlüssel:
+
+```json
+{"active_version":1,"keys":{"1":"0000000000000000000000000000000000000000000000000000000000000000"}}
+```
+
+In einer isolierten Testkopie lässt sich die Datei mit diesem Beispiel unter
+`storage/license-keys-test.json` anlegen. Die aktive Version und alle zum
+Entschlüsseln benötigten früheren Versionen müssen vorhanden sein. Das Beispiel
+ist öffentlich bekannt und darf niemals für echte Lizenzdaten verwendet
+werden. `php tests\license-secret-file.php` erzeugt und entfernt seine eigene
+isolierte Testkopie und verändert keine vorhandene Konfiguration.
+
+Für den Produktivbetrieb sind insbesondere das tatsächliche Webverzeichnis,
+PHP-Benutzer und Dateirechte, mögliche Zugriffe anderer Anwendungen und
+Hosting-Backups sowie getrennte Sicherung und Wiederherstellung ungeklärt.
+Eine `.htaccess` kann nur HTTP-Zugriffe beschränken, soweit der Webserver sie
+berücksichtigt; sie schützt nicht vor Dateizugriffen anderer Prozesse. Echte
+Lizenzschlüssel deshalb nicht mit der Testdatei speichern.
 
 Für die lokale QR-Erzeugung wird `qrcode-generator` 2.0.4 von Kazuhiko
 Arase verwendet. Die mitgelieferte Bibliothek steht unter der MIT-Lizenz;

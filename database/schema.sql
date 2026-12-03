@@ -5,6 +5,10 @@ CREATE TABLE app_users (
     can_manage_handover BOOLEAN NOT NULL DEFAULT FALSE,
     can_manage_users BOOLEAN NOT NULL DEFAULT FALSE,
     can_manage_inventory_settings BOOLEAN NOT NULL DEFAULT FALSE,
+    can_read_inventory BOOLEAN NOT NULL DEFAULT FALSE,
+    can_edit_inventory BOOLEAN NOT NULL DEFAULT FALSE,
+    can_manage_licenses BOOLEAN NOT NULL DEFAULT FALSE,
+    can_view_license_keys BOOLEAN NOT NULL DEFAULT FALSE,
     two_factor_profile ENUM('it_team', 'read_only') NOT NULL DEFAULT 'it_team',
     totp_secret TEXT NULL,
     totp_last_counter BIGINT NULL,
@@ -111,6 +115,69 @@ CREATE TABLE inventory_room_aliases (
     CONSTRAINT fk_inventory_room_alias_room FOREIGN KEY (room_id) REFERENCES inventory_rooms(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE software_products (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    publisher VARCHAR(150) NOT NULL DEFAULT '',
+    notes TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_software_product_identity (name, publisher)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_pools (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    product_id BIGINT UNSIGNED NOT NULL,
+    license_model ENUM('device', 'installation', 'user', 'concurrent', 'site') NOT NULL,
+    purchased_quantity INT UNSIGNED NULL,
+    supplier VARCHAR(150) NOT NULL DEFAULT '',
+    purchase_date DATE NULL,
+    purchase_price DECIMAL(12,2) NULL,
+    contract_reference VARCHAR(100) NOT NULL DEFAULT '',
+    notes TEXT NOT NULL,
+    status ENUM('active', 'disabled', 'archived') NOT NULL DEFAULT 'active',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX ix_license_pools_product (product_id),
+    INDEX ix_license_pools_status (status),
+    CONSTRAINT fk_license_pools_product FOREIGN KEY (product_id) REFERENCES software_products(id),
+    CONSTRAINT ck_license_pools_quantity CHECK (
+        (license_model = 'site' AND purchased_quantity IS NULL)
+        OR (license_model <> 'site' AND purchased_quantity IS NOT NULL AND purchased_quantity > 0)
+    ),
+    CONSTRAINT ck_license_pools_price CHECK (purchase_price IS NULL OR purchase_price >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_periods (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    license_pool_id BIGINT UNSIGNED NOT NULL,
+    valid_from DATE NOT NULL,
+    expires_on DATE NULL,
+    renewal_cycle ENUM('manual', 'monthly', 'annual', 'other') NOT NULL DEFAULT 'manual',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_license_period_start (license_pool_id, valid_from),
+    INDEX ix_license_period_expiry (expires_on),
+    CONSTRAINT fk_license_period_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
+    CONSTRAINT ck_license_period_dates CHECK (expires_on IS NULL OR expires_on >= valid_from)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_keys (
+    id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    license_pool_id BIGINT UNSIGNED NOT NULL,
+    key_version TINYINT UNSIGNED NOT NULL,
+    encrypted_value TEXT NOT NULL,
+    status ENUM('active', 'revoked') NOT NULL DEFAULT 'active',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    revoked_at DATETIME NULL,
+    INDEX ix_license_keys_pool_status (license_pool_id, status),
+    CONSTRAINT fk_license_keys_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
+    CONSTRAINT ck_license_keys_revocation CHECK (
+        (status = 'active' AND revoked_at IS NULL)
+        OR (status = 'revoked' AND revoked_at IS NOT NULL)
+    )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE devices (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     inventory_number VARCHAR(100) NOT NULL UNIQUE,
@@ -152,6 +219,48 @@ CREATE TABLE devices (
     ),
     CONSTRAINT ck_devices_inventory_batch CHECK (
         inventory_batch IS NULL OR inventory_batch REGEXP '^(0[1-9]|[1-9][0-9])$'
+    )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_device_assignments (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    license_pool_id BIGINT UNSIGNED NOT NULL,
+    device_id BIGINT UNSIGNED NOT NULL,
+    assigned_by BIGINT UNSIGNED NOT NULL,
+    assigned_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    removed_by BIGINT UNSIGNED NULL,
+    removed_at DATETIME(6) NULL,
+    active_device_id BIGINT UNSIGNED GENERATED ALWAYS AS
+        (CASE WHEN removed_at IS NULL THEN device_id ELSE NULL END) STORED,
+    UNIQUE KEY uq_license_device_active (license_pool_id, active_device_id),
+    INDEX ix_license_device_device (device_id, removed_at),
+    CONSTRAINT fk_license_device_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
+    CONSTRAINT fk_license_device_device FOREIGN KEY (device_id) REFERENCES devices(id),
+    CONSTRAINT fk_license_device_assigned_by FOREIGN KEY (assigned_by) REFERENCES app_users(id),
+    CONSTRAINT fk_license_device_removed_by FOREIGN KEY (removed_by) REFERENCES app_users(id),
+    CONSTRAINT ck_license_device_removal CHECK (
+        (removed_at IS NULL AND removed_by IS NULL)
+        OR (removed_at IS NOT NULL AND removed_by IS NOT NULL)
+    )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_user_assignments (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    license_pool_id BIGINT UNSIGNED NOT NULL,
+    user_name VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci NOT NULL,
+    assigned_by BIGINT UNSIGNED NOT NULL,
+    assigned_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    removed_by BIGINT UNSIGNED NULL,
+    removed_at DATETIME(6) NULL,
+    active_user_name VARCHAR(150) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci
+        GENERATED ALWAYS AS (CASE WHEN removed_at IS NULL THEN user_name ELSE NULL END) STORED,
+    UNIQUE KEY uq_license_user_active (license_pool_id, active_user_name),
+    CONSTRAINT fk_license_user_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
+    CONSTRAINT fk_license_user_assigned_by FOREIGN KEY (assigned_by) REFERENCES app_users(id),
+    CONSTRAINT fk_license_user_removed_by FOREIGN KEY (removed_by) REFERENCES app_users(id),
+    CONSTRAINT ck_license_user_removal CHECK (
+        (removed_at IS NULL AND removed_by IS NULL)
+        OR (removed_at IS NOT NULL AND removed_by IS NOT NULL)
     )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

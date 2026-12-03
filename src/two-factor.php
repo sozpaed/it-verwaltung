@@ -13,13 +13,19 @@ function twoFactorRequired(array $account): bool
 
 function twoFactorAccount(PDO $database, int $userId, bool $lock = false): ?array
 {
-    $query = $database->prepare(
-        'SELECT u.id, u.username, u.password_hash, u.can_manage_users, u.can_manage_handover,
-                u.can_manage_inventory_settings, u.two_factor_profile, u.totp_secret, u.totp_last_counter, u.totp_enrollment_required,
-                u.auth_version, p.required AS profile_required
-         FROM app_users u INNER JOIN two_factor_profiles p ON p.profile = u.two_factor_profile
-         WHERE u.id = ? AND u.active = 1' . ($lock ? ' FOR UPDATE' : '')
-    );
+    $inventoryPermissionFields = inventoryAccessPermissionsAvailable($database)
+        ? 'u.can_read_inventory, u.can_edit_inventory'
+        : '0 AS can_read_inventory, 0 AS can_edit_inventory';
+    $licensePermissionFields = licensePermissionsAvailable($database)
+        ? 'u.can_manage_licenses, u.can_view_license_keys'
+        : '0 AS can_manage_licenses, 0 AS can_view_license_keys';
+    $sql = 'SELECT u.id, u.username, u.password_hash, u.can_manage_users, u.can_manage_handover,
+                   u.can_manage_inventory_settings, ' . $inventoryPermissionFields . ', ' . $licensePermissionFields . ',
+                   u.two_factor_profile, u.totp_secret, u.totp_last_counter, u.totp_enrollment_required,
+                   u.auth_version, p.required AS profile_required
+            FROM app_users u INNER JOIN two_factor_profiles p ON p.profile = u.two_factor_profile
+            WHERE u.id = ? AND u.active = 1' . ($lock ? ' FOR UPDATE' : '');
+    $query = $database->prepare($sql);
     $query->execute([$userId]);
     $account = $query->fetch();
     return $account === false ? null : $account;

@@ -66,7 +66,7 @@ function testRequest(string $path, string &$cookie, ?array $form = null): array
             $cookie = $match[1];
         }
     }
-    return [(int) $status[1], $body];
+    return [(int) $status[1], $body, $http_response_header];
 }
 
 function testCsrf(string $html): string
@@ -157,6 +157,11 @@ httpExpect($status === 200 && str_contains($html, 'Zwei-Faktor-Anmeldung') && !s
     'csrf' => testCsrf($html), 'action' => 'create_user', 'new_username' => 'blocked',
 ]);
 httpExpect($status === 403, 'Unvollständige Anmeldung erlaubte eine geschützte Aktion.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($html), 'action' => 'set_license_permissions',
+    'account_id' => (string) $adminId, 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 403, 'Unvollständige Zwei-Faktor-Anmeldung erlaubte das Vergeben von Lizenzrechten.');
 [$status, $html] = testRequest('/', $cookie, [
     'csrf' => testCsrf($html), 'action' => 'two_factor_verify', 'code' => 'invalid',
 ]);
@@ -170,6 +175,21 @@ httpExpect($status === 200 && str_contains($adminPage, '<h2>Benutzerkonten</h2>'
     && str_contains($adminPage, 'mindestens zwei aktive')
     && !str_contains($adminPage, 'can_manage_handover') && !str_contains($adminPage, 'Ausgaberecht'),
     'Administratorzugriff, Warnung oder Deaktivierung des Ausgaberechts fehlerhaft.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $adminId, 'can_read_inventory' => '1', 'can_edit_inventory' => '1',
+]);
+$permissions = $db->prepare('SELECT can_read_inventory, can_edit_inventory FROM app_users WHERE id = ?');
+$permissions->execute([$adminId]);
+$adminPermissions = $permissions->fetch();
+httpExpect($status === 303 && (bool) $adminPermissions['can_read_inventory'] && (bool) $adminPermissions['can_edit_inventory'],
+    'Administrator kann sich Inventarberechtigungen nicht selbst zuweisen.');
+[$status, $adminPage] = testRequest('/?konten=1', $cookie);
+httpExpect($status === 200 && str_contains($adminPage, 'Inventarzugriff')
+    && str_contains($adminPage, 'Geräteübersicht und Gerätedetails ansehen')
+    && str_contains($adminPage, 'Lizenzrechte')
+    && str_contains($adminPage, 'Lizenzschlüssel im Klartext ansehen'),
+    'Die Inventar- oder Lizenzberechtigungen fehlen in der Benutzerverwaltung.');
 [$status, $auditPage] = testRequest('/?protokoll=1', $cookie);
 httpExpect($status === 200 && str_contains($auditPage, 'Sicherheits- und Änderungsprotokoll')
     && str_contains($auditPage, 'login failed') && str_contains($auditPage, 'two factor login succeeded')
@@ -552,9 +572,16 @@ httpExpect((int) $query->fetchColumn() === 0, 'Abgewiesener Antrag legte ein Kon
     'new_password' => $otherPassword, 'confirm_password' => $otherPassword, 'two_factor_profile' => 'read_only',
 ]);
 httpExpect($status === 303, 'Konto konnte nicht angelegt werden.');
-$query = $db->prepare('SELECT id FROM app_users WHERE username = ?');
+$query = $db->prepare('SELECT id, can_manage_licenses, can_view_license_keys FROM app_users WHERE username = ?');
 $query->execute([$otherName]);
-$otherId = (int) $query->fetchColumn();
+$otherAccount = $query->fetch();
+$otherId = (int) $otherAccount['id'];
+httpExpect(!(bool) $otherAccount['can_manage_licenses'] && !(bool) $otherAccount['can_view_license_keys'],
+    'Ein neues Konto erhielt unerwartet Lizenzrechte.');
+$permissions->execute([$otherId]);
+$defaultPermissions = $permissions->fetch();
+httpExpect(!(bool) $defaultPermissions['can_read_inventory'] && !(bool) $defaultPermissions['can_edit_inventory'],
+    'Ein neues Konto erhielt unerwartet Inventarzugriff.');
 $db->prepare('UPDATE app_users SET can_manage_handover = 1 WHERE id = ?')->execute([$otherId]);
 $db->prepare("INSERT INTO devices (inventory_number, category, model, location, device_condition, notes)
     VALUES (?, '', '', '', 'Gut', '')")->execute(['test-device-' . bin2hex(random_bytes(6))]);
@@ -564,6 +591,361 @@ $db->prepare("INSERT INTO handovers (device_id, recipient_id, recipient_class, k
 $otherCookie = '';
 [$status, $otherPage] = testLogin($otherCookie, $otherName, $otherPassword);
 httpExpect($status === 200 && str_contains($otherPage, 'dringend empfohlen'), 'Freiwilliger 2FA-Hinweis fehlt.');
+[$status] = testRequest('/?geraete=1', $otherCookie);
+httpExpect($status === 403, 'Konto ohne Inventarrecht konnte die Geräteübersicht lesen.');
+[$status] = testRequest('/?konten=1', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 403, 'Nichtadministratives Konto konnte Inventarberechtigungen vergeben.');
+[$status] = testRequest('/?konten=1', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 403, 'Nichtadministratives Konto konnte Lizenzberechtigungen vergeben.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_manage_licenses' => '1',
+]);
+$licensePermissions = $db->prepare('SELECT can_manage_licenses, can_view_license_keys FROM app_users WHERE id = ?');
+$licensePermissions->execute([$otherId]);
+$managerOnly = $licensePermissions->fetch();
+httpExpect($status === 303 && (bool) $managerOnly['can_manage_licenses'] && !(bool) $managerOnly['can_view_license_keys'],
+    'Lizenzverwaltung gewährte automatisch Schlüsselanzeige.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_view_license_keys' => '1',
+]);
+$licensePermissions->execute([$otherId]);
+$keyViewerOnly = $licensePermissions->fetch();
+httpExpect($status === 303 && !(bool) $keyViewerOnly['can_manage_licenses'] && (bool) $keyViewerOnly['can_view_license_keys'],
+    'Schlüsselanzeigerecht konnte nicht unabhängig vergeben werden.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
+]);
+$licensePermissions->execute([$otherId]);
+$allLicensePermissions = $licensePermissions->fetch();
+httpExpect($status === 303 && (bool) $allLicensePermissions['can_manage_licenses']
+    && (bool) $allLicensePermissions['can_view_license_keys'],
+    'Lizenzrechte konnten nicht gemeinsam vergeben werden.');
+$licensePermissionAudit = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events
+     WHERE event_type = 'permission_changed' AND target_id = ?
+       AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.permission')) = 'license_module'"
+);
+$licensePermissionAudit->execute([$otherId]);
+httpExpect((int) $licensePermissionAudit->fetchColumn() === 3,
+    'Lizenzberechtigungsänderungen wurden nicht korrekt protokolliert.');
+[$status] = testRequest('/', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'save_device', 'Inventarnummer' => 'UNAUTHORIZED',
+]);
+httpExpect($status === 403, 'Konto ohne Inventarrecht konnte ein Gerät anlegen.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nicht einzeln vergeben werden.');
+
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $adminId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 303, 'Lizenzrechte konnten dem Administratorkonto nicht vergeben werden.');
+$licenseProductName = 'HTTP-Lizenztest-' . bin2hex(random_bytes(6));
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_license_product',
+    'product_name' => $licenseProductName, 'active' => '1',
+]);
+httpExpect($status === 303, 'Testprodukt konnte nicht über HTTP angelegt werden.');
+$query = $db->prepare('SELECT id FROM software_products WHERE name = ?');
+$query->execute([$licenseProductName]);
+$licenseProductId = (int) $query->fetchColumn();
+httpExpect($licenseProductId > 0, 'Testprodukt wurde nicht gespeichert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_license_pool',
+    'product_id' => (string) $licenseProductId, 'license_model' => 'site', 'status' => 'active',
+]);
+httpExpect($status === 303, 'Testlizenzbestand konnte nicht über HTTP angelegt werden.');
+$query = $db->prepare('SELECT id FROM license_pools WHERE product_id = ?');
+$query->execute([$licenseProductId]);
+$licensePoolId = (int) $query->fetchColumn();
+httpExpect($licensePoolId > 0, 'Testlizenzbestand wurde nicht gespeichert.');
+$testLicenseKey = 'HTTP-TEST-KEY-' . bin2hex(random_bytes(12));
+[$status, $body, $headers] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'store_license_key',
+    'pool_id' => (string) $licensePoolId, 'license_key' => $testLicenseKey,
+]);
+httpExpect($status === 303 && !str_contains($body . implode("\n", $headers), $testLicenseKey),
+    'Testschlüssel konnte nicht sicher über HTTP gespeichert werden.');
+$query = $db->prepare('SELECT id, encrypted_value FROM license_keys WHERE license_pool_id = ?');
+$query->execute([$licensePoolId]);
+$keyRecord = $query->fetch();
+httpExpect(is_array($keyRecord) && !str_contains($keyRecord['encrypted_value'], $testLicenseKey),
+    'Testschlüssel fehlt oder wurde nicht verschlüsselt gespeichert.');
+$licenseKeyId = (string) $keyRecord['id'];
+[$status, $licensePage] = testRequest('/?lizenzen=1', $cookie);
+httpExpect($status === 200 && !str_contains($licensePage, $testLicenseKey)
+    && str_contains($licensePage, 'name="action" value="show_license_key"'),
+    'Lizenzübersicht enthält Klartext oder das Anzeigeformular fehlt.');
+[$status, $body] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => str_repeat('0', 64), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+httpExpect($status === 400 && !str_contains($body, $testLicenseKey), 'Schlüsselanzeige ohne gültiges CSRF-Token erlaubt.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $adminId, 'can_manage_licenses' => '1',
+]);
+httpExpect($status === 303, 'Schlüsselanzeigerecht konnte nicht entzogen werden.');
+[$status, $body] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+httpExpect($status === 403 && !str_contains($body, $testLicenseKey), 'Schlüsselanzeige ohne separates Anzeigerecht erlaubt.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $adminId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 303, 'Schlüsselanzeigerecht konnte nicht wiederhergestellt werden.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $adminId,
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nicht entzogen werden.');
+[$status, $body] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+httpExpect($status === 403 && !str_contains($body, $testLicenseKey), 'Schlüsselanzeige ohne Inventar-Leserecht erlaubt.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $adminId, 'can_read_inventory' => '1', 'can_edit_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventarberechtigungen konnten nicht wiederhergestellt werden.');
+$pendingCookie = '';
+[$status, $pendingPage] = testLogin($pendingCookie, $username, $password);
+[$status, $body] = testRequest('/?lizenzen=1', $pendingCookie, [
+    'csrf' => testCsrf($pendingPage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+httpExpect($status === 403 && !str_contains($body, $testLicenseKey), 'Schlüsselanzeige vor Abschluss der Anmeldung erlaubt.');
+[$status, $otherLicensePage] = testRequest('/?lizenzen=1', $otherCookie);
+[$status, $body] = testRequest('/?lizenzen=1', $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+httpExpect($status === 403 && !str_contains($body, $testLicenseKey), 'Schlüsselanzeige ohne abgeschlossene 2FA erlaubt.');
+[$status, $body, $headers] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+$headerText = strtolower(implode("\n", $headers));
+httpExpect($status === 200 && $body === $testLicenseKey
+    && str_contains($headerText, 'content-type: text/plain; charset=utf-8')
+    && str_contains($headerText, 'cache-control: no-store')
+    && str_contains($headerText, "content-security-policy: default-src 'none'; frame-ancestors 'none'")
+    && str_contains($headerText, 'referrer-policy: no-referrer'),
+    'Berechtigte Anzeige oder Schutzheader der Schlüsselantwort fehlerhaft.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'revoke_license_key',
+    'pool_id' => (string) $licensePoolId, 'key_id' => $licenseKeyId, 'confirm_revoke' => '1',
+]);
+httpExpect($status === 303, 'Testschlüssel konnte nicht über HTTP widerrufen werden.');
+[$status, $body] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
+]);
+httpExpect($status === 400 && !str_contains($body, $testLicenseKey), 'Widerrufener Schlüssel blieb anzeigbar.');
+$query = $db->prepare(
+    "SELECT event_type, details FROM audit_events
+     WHERE entity_type = 'license_key' AND entity_id = ? ORDER BY sequence"
+);
+$query->execute([$licenseKeyId]);
+$keyEvents = $query->fetchAll();
+httpExpect(array_column($keyEvents, 'event_type') === ['license_key_stored', 'license_key_viewed', 'license_key_revoked']
+    && !str_contains(json_encode($keyEvents, JSON_THROW_ON_ERROR), $testLicenseKey),
+    'Schlüsselaktionen wurden nicht korrekt oder mit Klartext protokolliert.');
+
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'save_license_pool',
+    'product_id' => (string) $licenseProductId, 'license_model' => 'device',
+    'purchased_quantity' => '1', 'status' => 'active',
+]);
+httpExpect($status === 303, 'Gerätelizenzbestand konnte nicht angelegt werden.');
+$query = $db->prepare("SELECT id FROM license_pools WHERE product_id = ? AND license_model = 'device'");
+$query->execute([$licenseProductId]);
+$devicePoolId = (int) $query->fetchColumn();
+httpExpect($devicePoolId > 0, 'Gerätelizenzbestand fehlt.');
+$db->prepare("INSERT INTO devices (inventory_number, category, model, location, device_condition, notes)
+    VALUES (?, '', '', '', 'Gut', '')")->execute(['test-license-device-' . bin2hex(random_bytes(6))]);
+$secondLicenseDeviceId = (int) $db->lastInsertId();
+[$status] = testRequest('/?lizenzen=1', $pendingCookie, [
+    'csrf' => testCsrf($pendingPage), 'action' => 'assign_license_device',
+    'pool_id' => (string) $devicePoolId, 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 403, 'Unvollständige Anmeldung erlaubte eine Geräte-Lizenzzuordnung.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'assign_license_device',
+    'pool_id' => (string) $devicePoolId, 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 303, 'Gerät konnte nicht zugeordnet werden.');
+[$status, $assignmentPage] = testRequest('/?lizenzen=1', $cookie);
+httpExpect($status === 200 && str_contains($assignmentPage, '1 zugeordnet')
+    && str_contains($assignmentPage, '0 frei'), 'Zuordnung und freie Plätze werden nicht angezeigt.');
+[$status, $assignedDevicePage] = testRequest('/?id=' . $deviceId, $otherCookie);
+httpExpect($status === 200 && str_contains($assignedDevicePage, 'Zugeordnete Lizenzbestände')
+    && str_contains($assignedDevicePage, $licenseProductName),
+    'Ein leseberechtigtes Konto sieht die Lizenzzuordnung in den Gerätedetails nicht.');
+[$status, $warningPage] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($assignmentPage), 'action' => 'assign_license_device',
+    'pool_id' => (string) $devicePoolId, 'device_id' => (string) $secondLicenseDeviceId,
+]);
+httpExpect($status === 409 && str_contains($warningPage, 'Platzüberschreitung bestätigen')
+    && str_contains($warningPage, $licenseProductName)
+    && str_contains($warningPage, 'Gekauft sind 1 Plätze'), 'Warnung vor Platzüberschreitung fehlt.');
+$query = $db->prepare('SELECT COUNT(*) FROM license_device_assignments WHERE license_pool_id = ? AND removed_at IS NULL');
+$query->execute([$devicePoolId]);
+httpExpect((int) $query->fetchColumn() === 1, 'Überschreitung wurde ohne Bestätigung gespeichert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($warningPage), 'action' => 'assign_license_device',
+    'pool_id' => (string) $devicePoolId, 'device_id' => (string) $secondLicenseDeviceId,
+    'confirm_over_limit' => '1', 'confirmed_count' => '0', 'confirmed_quantity' => '1',
+]);
+httpExpect($status === 409, 'Eine veraltete Überschreitungsbestätigung wurde akzeptiert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($warningPage), 'action' => 'assign_license_device',
+    'pool_id' => (string) $devicePoolId, 'device_id' => (string) $secondLicenseDeviceId,
+    'confirm_over_limit' => '1', 'confirmed_count' => '1', 'confirmed_quantity' => '1',
+]);
+httpExpect($status === 303, 'Bestätigte Überschreitung wurde nicht gespeichert.');
+[$status, $assignmentPage] = testRequest('/?lizenzen=1', $cookie);
+httpExpect($status === 200 && str_contains($assignmentPage, '1 überzählig'),
+    'Die Platzüberschreitung wird nicht angezeigt.');
+$query = $db->prepare(
+    'SELECT id FROM license_device_assignments WHERE license_pool_id = ? AND device_id = ? AND removed_at IS NULL'
+);
+$query->execute([$devicePoolId, $secondLicenseDeviceId]);
+$assignmentId = (int) $query->fetchColumn();
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($assignmentPage), 'action' => 'unassign_license_device',
+    'pool_id' => (string) $devicePoolId, 'assignment_id' => (string) $assignmentId, 'confirm_unassign' => '1',
+]);
+httpExpect($status === 303, 'Gerätezuordnung konnte nicht entfernt werden.');
+$query = $db->prepare(
+    "SELECT event_type FROM audit_events WHERE entity_type = 'license_assignment' AND entity_id = ? ORDER BY sequence"
+);
+$query->execute([(string) $assignmentId]);
+httpExpect($query->fetchAll(PDO::FETCH_COLUMN) === ['license_device_assigned', 'license_device_unassigned'],
+    'Zuordnung und Entfernung wurden nicht protokolliert.');
+
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'save_license_pool',
+    'product_id' => (string) $licenseProductId, 'license_model' => 'user',
+    'purchased_quantity' => '1', 'status' => 'active',
+]);
+httpExpect($status === 303, 'Benutzerlizenzbestand konnte nicht angelegt werden.');
+$query = $db->prepare("SELECT id FROM license_pools WHERE product_id = ? AND license_model = 'user'");
+$query->execute([$licenseProductId]);
+$userPoolId = (int) $query->fetchColumn();
+$userName = 'test-user-<tag>-' . bin2hex(random_bytes(6));
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 303, 'Lizenzverwaltungsrecht für den Lesetest konnte nicht entzogen werden.');
+[$status] = testRequest('/?lizenzen=1', $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => $userName,
+]);
+httpExpect($status === 403, 'Leserecht allein erlaubte eine Benutzer-Lizenzzuordnung.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 303, 'Lizenzverwaltungsrecht konnte nicht wiederhergestellt werden.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => 'invalid', 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => $userName,
+]);
+httpExpect($status === 400, 'Benutzer-Lizenzzuordnung ohne gültiges CSRF-Token erlaubt.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($assignmentPage), 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => $userName,
+]);
+httpExpect($status === 303, 'Benutzerkennung konnte nicht zugeordnet werden.');
+[$status, $userSearchPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName), $otherCookie);
+httpExpect($status === 200 && str_contains($userSearchPage, htmlspecialchars($userName, ENT_QUOTES, 'UTF-8'))
+    && !str_contains($userSearchPage, $userName) && str_contains($userSearchPage, $licenseProductName),
+    'Leseberechtigte Suche nach Benutzerkennung oder HTML-Maskierung fehlgeschlagen.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($assignmentPage), 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => strtoupper($userName),
+]);
+httpExpect($status === 400, 'Doppelte Benutzerkennung mit anderer Großschreibung wurde zugelassen.');
+$secondUserName = 'second-' . bin2hex(random_bytes(6));
+[$status, $userWarning] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($assignmentPage), 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => $secondUserName,
+]);
+httpExpect($status === 409 && str_contains($userWarning, 'Platzüberschreitung bestätigen')
+    && str_contains($userWarning, $secondUserName), 'Warnung für Benutzerlizenz fehlt.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($userWarning), 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => $secondUserName,
+    'confirm_over_limit' => '1', 'confirmed_count' => '0', 'confirmed_quantity' => '1',
+]);
+httpExpect($status === 409, 'Veraltete Bestätigung der Benutzerzuordnung wurde akzeptiert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($userWarning), 'action' => 'assign_license_user',
+    'pool_id' => (string) $userPoolId, 'user_name' => $secondUserName,
+    'confirm_over_limit' => '1', 'confirmed_count' => '1', 'confirmed_quantity' => '1',
+]);
+httpExpect($status === 303, 'Bestätigte Benutzerzuordnung wurde nicht gespeichert.');
+$query = $db->prepare('SELECT id FROM license_user_assignments WHERE license_pool_id = ? AND user_name = ? AND removed_at IS NULL');
+$query->execute([$userPoolId, $secondUserName]);
+$userAssignmentId = (int) $query->fetchColumn();
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($assignmentPage), 'action' => 'unassign_license_user',
+    'pool_id' => (string) $userPoolId, 'assignment_id' => (string) $userAssignmentId, 'confirm_unassign' => '1',
+]);
+httpExpect($status === 303, 'Benutzerzuordnung konnte nicht entfernt werden.');
+$query = $db->prepare(
+    "SELECT event_type, details FROM audit_events WHERE entity_type = 'license_user_assignment' AND entity_id = ? ORDER BY sequence"
+);
+$query->execute([(string) $userAssignmentId]);
+$userEvents = $query->fetchAll();
+httpExpect(array_column($userEvents, 'event_type') === ['license_user_assigned', 'license_user_unassigned']
+    && !str_contains(json_encode($userEvents, JSON_THROW_ON_ERROR), $secondUserName),
+    'Benutzerzuordnung wurde nicht korrekt oder mit Kennung protokolliert.');
+
+[$status, $otherPage] = testRequest('/?konten=1', $otherCookie);
+httpExpect($status === 200 && !str_contains($otherPage, 'href="/?neu=1"'),
+    'Ein leseberechtigtes Konto erhielt sichtbar Geräte-Änderungszugriff.');
+[$status] = testRequest('/', $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'save_device', 'id' => (string) $deviceId,
+    'Inventarnummer' => 'UNAUTHORIZED-UPDATE',
+]);
+httpExpect($status === 403, 'Leserecht erlaubte das Bearbeiten eines Geräts.');
+[$status, $devicePage] = testRequest('/?id=' . $deviceId, $otherCookie);
+httpExpect($status === 200 && str_contains($devicePage, '<h2>Gerätedetails</h2>')
+    && !str_contains($devicePage, 'name="action" value="save_device"'),
+    'Leserecht erlaubt keine sichere Geräteansicht ohne Bearbeitungsformular.');
+[$status] = testRequest('/?neu=1', $otherCookie);
+httpExpect($status === 403, 'Leserecht erlaubte die Geräteanlage.');
+[$status, $readOnlyLabels] = testRequest('/?etiketten=1', $otherCookie);
+httpExpect($status === 200 && !str_contains($readOnlyLabels, 'name="action" value="complete_inventory_label"'),
+    'Leserecht erlaubt kein sichtbares Erledigen von Etiketten.');
+[$status] = testRequest('/?etiketten=1', $otherCookie, [
+    'csrf' => testCsrf($readOnlyLabels), 'action' => 'complete_inventory_label',
+    'expansion_id' => (string) $firstExpansion, 'identity_id' => (string) $otherLabelIdentity,
+]);
+httpExpect($status === 403, 'Leserecht erlaubte das Erledigen eines Etiketts.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_edit_inventory' => '1',
+]);
+$permissions->execute([$otherId]);
+$elevatedPermissions = $permissions->fetch();
+httpExpect($status === 303 && (bool) $elevatedPermissions['can_read_inventory']
+    && (bool) $elevatedPermissions['can_edit_inventory'],
+    'Änderungsrecht schloss das Leserecht nicht automatisch ein.');
+[$status, $otherPage] = testRequest('/?konten=1', $otherCookie);
+httpExpect($status === 200 && str_contains($otherPage, 'href="/?neu=1"'),
+    'Änderungsrecht wurde nicht unmittelbar wirksam.');
 [$status] = testRequest('/?stammdaten=status', $otherCookie);
 httpExpect($status === 403, 'Konto ohne Einstellungsrecht konnte Status verwalten.');
 [$status] = testRequest('/?stammdaten=status', $otherCookie, [
@@ -649,6 +1031,38 @@ httpExpect($status === 200 && str_contains($otherPage, '<h2>Anmelden</h2>'), 'Re
 httpExpect($status === 200 && str_contains($otherPage, 'Zwei-Faktor-Anmeldung einrichten'), 'Reset erzwang keine erneute Einrichtung.');
 
 [$status, $adminPage] = testRequest('/?konten=1', $cookie);
+httpExpect($status === 200 && str_contains($adminPage, 'name="action" value="deactivate_user"'),
+    'Die Kontoverwaltung bietet keine Kontodeaktivierung.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'deactivate_user',
+    'account_id' => (string) $adminId, 'confirm_deactivation' => '1',
+]);
+httpExpect($status === 400, 'Das eigene Administratorkonto konnte deaktiviert werden.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'deactivate_user',
+    'account_id' => (string) $otherId, 'confirm_deactivation' => '1',
+]);
+$accountState = $db->prepare(
+    'SELECT active, can_manage_users, can_manage_handover, can_manage_inventory_settings,
+            can_read_inventory, can_edit_inventory, can_manage_licenses, can_view_license_keys, auth_version
+     FROM app_users WHERE id = ?'
+);
+$accountState->execute([$otherId]);
+$disabledAccount = $accountState->fetch();
+httpExpect($status === 303 && !(bool) $disabledAccount['active']
+    && !(bool) $disabledAccount['can_manage_users'] && !(bool) $disabledAccount['can_manage_handover']
+    && !(bool) $disabledAccount['can_manage_inventory_settings'] && !(bool) $disabledAccount['can_read_inventory']
+    && !(bool) $disabledAccount['can_edit_inventory'] && !(bool) $disabledAccount['can_manage_licenses']
+    && !(bool) $disabledAccount['can_view_license_keys'] && (int) $disabledAccount['auth_version'] > 0,
+    'Kontodeaktivierung entzog nicht alle Rechte oder invalidierte die Sitzung nicht.');
+$deactivationAudit = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'user_deactivated' AND target_id = ?"
+);
+$deactivationAudit->execute([$otherId]);
+httpExpect((int) $deactivationAudit->fetchColumn() === 1, 'Kontodeaktivierung wurde nicht protokolliert.');
+[$status, $otherPage] = testRequest('/', $otherCookie);
+httpExpect($status === 200 && str_contains($otherPage, '<h2>Anmelden</h2>'),
+    'Eine bestehende Sitzung blieb nach Kontodeaktivierung gültig.');
 [$status] = testRequest('/', $cookie, ['csrf' => testCsrf($adminPage), 'action' => 'logout']);
 httpExpect($status === 303, 'Administrator-Abmeldung fehlgeschlagen.');
 $cookie = '';
