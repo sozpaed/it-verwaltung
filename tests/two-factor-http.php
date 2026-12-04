@@ -69,6 +69,35 @@ function testRequest(string $path, string &$cookie, ?array $form = null): array
     return [(int) $status[1], $body, $http_response_header];
 }
 
+function testLicenseUpload(string &$cookie, string $csrf, string $products, string $pools): array
+{
+    global $testPort;
+    $boundary = 'test-' . bin2hex(random_bytes(12));
+    $body = '';
+    foreach (['csrf' => $csrf, 'action' => 'preview_license_import'] as $name => $value) {
+        $body .= "--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n";
+    }
+    foreach (['products_csv' => $products, 'pools_csv' => $pools] as $name => $content) {
+        $body .= "--$boundary\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"test.csv\"\r\n"
+            . "Content-Type: text/csv\r\n\r\n$content\r\n";
+    }
+    $body .= "--$boundary--\r\n";
+    $headers = ['Connection: close', 'Content-Type: multipart/form-data; boundary=' . $boundary];
+    if ($cookie !== '') {
+        $headers[] = 'Cookie: ' . $cookie;
+    }
+    $context = stream_context_create(['http' => [
+        'method' => 'POST', 'header' => implode("\r\n", $headers), 'content' => $body,
+        'ignore_errors' => true, 'follow_location' => 0, 'timeout' => 5,
+    ]]);
+    $result = file_get_contents('http://127.0.0.1:' . $testPort . '/?lizenzen=1', false, $context);
+    if ($result === false || !isset($http_response_header[0])
+        || !preg_match('/\AHTTP\/\S+ (\d{3})/', $http_response_header[0], $status)) {
+        throw new RuntimeException('HTTP-Testserver antwortet nicht.');
+    }
+    return [(int) $status[1], $result];
+}
+
 function testCsrf(string $html): string
 {
     if (!preg_match('/name="csrf" value="([0-9a-f]{64})"/', $html, $match)) {
@@ -652,6 +681,95 @@ httpExpect($status === 303, 'Inventar-Leserecht konnte nicht einzeln vergeben we
     'account_id' => (string) $adminId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
 ]);
 httpExpect($status === 303, 'Lizenzrechte konnten dem Administratorkonto nicht vergeben werden.');
+$productsImport = "import_id;name;publisher\np1;Importprodukt;Hersteller\n";
+$poolsImport = "import_id;product_import_id;license_model;purchased_quantity;supplier;purchase_date;purchase_price;contract_reference;status;valid_from;expires_on;renewal_cycle\n"
+    . "l1;p1;device;2;;;;;active;2025-01-01;2025-12-31;annual\n";
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions', 'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Lizenzrecht für Importtest konnte nicht entzogen werden.');
+[$status] = testLicenseUpload($otherCookie, testCsrf($otherPage), $productsImport, $poolsImport);
+httpExpect($status === 403, 'Lizenzimport ohne Verwaltungsrecht zugelassen.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
+    'account_id' => (string) $otherId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
+]);
+httpExpect($status === 303, 'Lizenzrecht für Importtest konnte nicht wiederhergestellt werden.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions', 'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventarrecht für Importtest konnte nicht entzogen werden.');
+[$status] = testLicenseUpload($otherCookie, testCsrf($otherPage), $productsImport, $poolsImport);
+httpExpect($status === 403, 'Lizenzimport ohne Inventar-Leserecht zugelassen.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventarrecht für Importtest konnte nicht wiederhergestellt werden.');
+[$status] = testLicenseUpload($cookie, str_repeat('0', 64), $productsImport, $poolsImport);
+httpExpect($status === 400, 'Lizenzimport akzeptierte einen ungültigen CSRF-Wert.');
+[$status] = testLicenseUpload($cookie, testCsrf($adminPage), $productsImport, str_replace('l1;p1;', 'l1;fehlt;', $poolsImport));
+httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM software_products')->fetchColumn() === 0,
+    'Ungültiger Import wurde akzeptiert oder teilweise gespeichert.');
+[$status] = testLicenseUpload($cookie, testCsrf($adminPage),
+    $productsImport . "p2;IMPORTPRODUKT;Hersteller\n", $poolsImport);
+httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM software_products')->fetchColumn() === 0,
+    'Produkte mit derselben Datenbankidentität wurden nicht vor der Vorschau abgelehnt.');
+[$status] = testLicenseUpload($cookie, testCsrf($adminPage), $productsImport, $poolsImport);
+httpExpect($status === 303, 'Gültige Lizenzimportvorschau fehlgeschlagen.');
+[$status, $importPage] = testRequest('/?lizenzen=1&importvorschau=1', $cookie);
+httpExpect($status === 200 && str_contains($importPage, 'Importprodukt')
+    && preg_match('/name="import_nonce" value="([a-f0-9]{64})"/', $importPage, $importNonce),
+    'Lizenzimportvorschau oder Bestätigung fehlt.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($importPage), 'action' => 'cancel_license_import',
+]);
+httpExpect($status === 303, 'Importvorschau konnte nicht verworfen werden.');
+[$status] = testRequest('/?lizenzen=1&importvorschau=1', $cookie, [
+    'csrf' => testCsrf($importPage), 'action' => 'confirm_license_import', 'import_nonce' => $importNonce[1],
+]);
+httpExpect($status === 400, 'Verworfene Importvorschau konnte noch gespeichert werden.');
+[$status] = testLicenseUpload($cookie, testCsrf($adminPage), $productsImport, $poolsImport);
+[$status, $importPage] = testRequest('/?lizenzen=1&importvorschau=1', $cookie);
+[$status] = testRequest('/?lizenzen=1&importvorschau=1', $cookie, [
+    'csrf' => testCsrf($importPage), 'action' => 'confirm_license_import', 'import_nonce' => str_repeat('0', 64),
+]);
+httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM software_products')->fetchColumn() === 0,
+    'Lizenzimport ohne gültige Vorschaubestätigung gespeichert.');
+[$status] = testLicenseUpload($cookie, testCsrf($adminPage), $productsImport, $poolsImport);
+[$status, $importPage] = testRequest('/?lizenzen=1&importvorschau=1', $cookie);
+preg_match('/name="import_nonce" value="([a-f0-9]{64})"/', $importPage, $importNonce);
+$db->exec("INSERT INTO software_products (name, publisher, notes) VALUES ('Zwischenzeitlich', '', '')");
+[$status] = testRequest('/?lizenzen=1&importvorschau=1', $cookie, [
+    'csrf' => testCsrf($importPage), 'action' => 'confirm_license_import', 'import_nonce' => $importNonce[1],
+]);
+httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM license_pools')->fetchColumn() === 0,
+    'Lizenzimport trotz zwischenzeitlicher Katalogänderung durchgeführt.');
+$db->exec("DELETE FROM software_products WHERE name = 'Zwischenzeitlich'");
+$originalAuditHash = $db->query('SELECT last_hash FROM audit_log_state WHERE id = 1')->fetchColumn();
+$db->exec("UPDATE audit_log_state SET last_hash = REPEAT('0', 64) WHERE id = 1");
+try {
+    [$status] = testRequest('/?lizenzen=1&importvorschau=1', $cookie, [
+        'csrf' => testCsrf($importPage), 'action' => 'confirm_license_import', 'import_nonce' => $importNonce[1],
+    ]);
+    httpExpect($status === 500 && (int) $db->query('SELECT COUNT(*) FROM software_products')->fetchColumn() === 0
+        && (int) $db->query('SELECT COUNT(*) FROM license_pools')->fetchColumn() === 0
+        && (int) $db->query('SELECT COUNT(*) FROM license_periods')->fetchColumn() === 0,
+        'Audit-Fehler führte zu einem teilweisen Import.');
+} finally {
+    $db->prepare('UPDATE audit_log_state SET last_hash = ? WHERE id = 1')->execute([$originalAuditHash]);
+}
+[$status] = testRequest('/?lizenzen=1&importvorschau=1', $cookie, [
+    'csrf' => testCsrf($importPage), 'action' => 'confirm_license_import', 'import_nonce' => $importNonce[1],
+]);
+httpExpect($status === 303 && (int) $db->query('SELECT COUNT(*) FROM software_products')->fetchColumn() === 1
+    && (int) $db->query('SELECT COUNT(*) FROM license_pools')->fetchColumn() === 1
+    && (int) $db->query('SELECT COUNT(*) FROM license_periods')->fetchColumn() === 1
+    && (int) $db->query("SELECT COUNT(*) FROM audit_events WHERE event_type = 'license_metadata_imported'")->fetchColumn() === 1,
+    'Lizenz-Erstimport oder Audit-Protokoll fehlgeschlagen.');
+[$status] = testLicenseUpload($cookie, testCsrf($adminPage), $productsImport, $poolsImport);
+httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM license_pools')->fetchColumn() === 1,
+    'Wiederholter Erstimport wurde zugelassen.');
 $licenseProductName = 'HTTP-Lizenztest-' . bin2hex(random_bytes(6));
 [$status] = testRequest('/?lizenzen=1', $cookie, [
     'csrf' => testCsrf($adminPage), 'action' => 'save_license_product',
@@ -770,6 +888,10 @@ $query = $db->prepare("SELECT id FROM license_pools WHERE product_id = ? AND lic
 $query->execute([$licenseProductId]);
 $devicePoolId = (int) $query->fetchColumn();
 httpExpect($devicePoolId > 0, 'Gerätelizenzbestand fehlt.');
+[$status, $freePage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($licenseProductName)
+    . '&modell=device&belegung=free', $otherCookie);
+httpExpect($status === 200 && !str_contains($freePage, 'Keine Lizenzbestände gefunden.')
+    && str_contains($freePage, 'value="free" selected'), 'Nicht belegte Gerätelizenz wurde nicht als frei gefunden.');
 $db->prepare("INSERT INTO devices (inventory_number, category, model, location, device_condition, notes)
     VALUES (?, '', '', '', 'Gut', '')")->execute(['test-license-device-' . bin2hex(random_bytes(6))]);
 $secondLicenseDeviceId = (int) $db->lastInsertId();
@@ -786,6 +908,10 @@ httpExpect($status === 303, 'Gerät konnte nicht zugeordnet werden.');
 [$status, $assignmentPage] = testRequest('/?lizenzen=1', $cookie);
 httpExpect($status === 200 && str_contains($assignmentPage, '1 zugeordnet')
     && str_contains($assignmentPage, '0 frei'), 'Zuordnung und freie Plätze werden nicht angezeigt.');
+[$status, $fullPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($licenseProductName)
+    . '&modell=device&belegung=free', $otherCookie);
+httpExpect($status === 200 && str_contains($fullPage, 'Keine Lizenzbestände gefunden.'),
+    'Vollständig belegte Gerätelizenz wurde als frei gefunden.');
 [$status, $assignedDevicePage] = testRequest('/?id=' . $deviceId, $otherCookie);
 httpExpect($status === 200 && str_contains($assignedDevicePage, 'Zugeordnete Lizenzbestände')
     && str_contains($assignedDevicePage, $licenseProductName),
@@ -815,6 +941,10 @@ httpExpect($status === 303, 'Bestätigte Überschreitung wurde nicht gespeichert
 [$status, $assignmentPage] = testRequest('/?lizenzen=1', $cookie);
 httpExpect($status === 200 && str_contains($assignmentPage, '1 überzählig'),
     'Die Platzüberschreitung wird nicht angezeigt.');
+[$status, $overPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($licenseProductName)
+    . '&modell=device&belegung=over', $otherCookie);
+httpExpect($status === 200 && str_contains($overPage, '1 überzählig'),
+    'Überschrittene Gerätelizenz wurde nicht gefunden.');
 $query = $db->prepare(
     'SELECT id FROM license_device_assignments WHERE license_pool_id = ? AND device_id = ? AND removed_at IS NULL'
 );
@@ -825,6 +955,10 @@ $assignmentId = (int) $query->fetchColumn();
     'pool_id' => (string) $devicePoolId, 'assignment_id' => (string) $assignmentId, 'confirm_unassign' => '1',
 ]);
 httpExpect($status === 303, 'Gerätezuordnung konnte nicht entfernt werden.');
+[$status, $overPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($licenseProductName)
+    . '&modell=device&belegung=over', $otherCookie);
+httpExpect($status === 200 && str_contains($overPage, 'Keine Lizenzbestände gefunden.'),
+    'Entfernte Gerätezuordnung wurde bei der Belegung gezählt.');
 $query = $db->prepare(
     "SELECT event_type FROM audit_events WHERE entity_type = 'license_assignment' AND entity_id = ? ORDER BY sequence"
 );
@@ -867,10 +1001,131 @@ httpExpect($status === 400, 'Benutzer-Lizenzzuordnung ohne gültiges CSRF-Token 
     'pool_id' => (string) $userPoolId, 'user_name' => $userName,
 ]);
 httpExpect($status === 303, 'Benutzerkennung konnte nicht zugeordnet werden.');
+$query = $db->prepare('SELECT id FROM license_user_assignments WHERE license_pool_id = ? AND removed_at IS NULL');
+$query->execute([$userPoolId]);
+$firstUserAssignmentId = (int) $query->fetchColumn();
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte für den Lizenztest nicht entzogen werden.');
+[$status] = testRequest('/?lizenzen=1&lizenzexport=1', $otherCookie);
+httpExpect($status === 403, 'Lizenzexport ohne Inventar-Leserecht erlaubt.');
+$anonymousCookie = '';
+[$status] = testRequest('/?lizenzen=1&lizenzexport=1', $anonymousCookie);
+httpExpect($status === 403, 'Lizenzexport ohne Anmeldung erlaubt.');
+foreach ([
+    ['action' => 'assign_license_user', 'user_name' => 'blocked-' . bin2hex(random_bytes(6))],
+    ['action' => 'unassign_license_user', 'assignment_id' => (string) $firstUserAssignmentId, 'confirm_unassign' => '1'],
+] as $attempt) {
+    [$status] = testRequest('/?lizenzen=1', $otherCookie, array_merge([
+        'csrf' => testCsrf($otherLicensePage), 'pool_id' => (string) $userPoolId,
+    ], $attempt));
+    httpExpect($status === 403, 'Lizenzverwaltung ohne Inventar-Leserecht änderte eine Benutzerzuordnung.');
+}
+$query = $db->prepare('SELECT COUNT(*) FROM license_user_assignments WHERE license_pool_id = ? AND removed_at IS NULL');
+$query->execute([$userPoolId]);
+httpExpect((int) $query->fetchColumn() === 1, 'Verweigerte Aktion veränderte Benutzerzuordnungen.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nach dem Lizenztest nicht wiederhergestellt werden.');
+[$status, $assignedUserPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&modell=user&belegung=assigned', $otherCookie);
+httpExpect($status === 200 && str_contains($assignedUserPage, '1 zugeordnet'),
+    'Zugeordnete Benutzerlizenz wurde nicht gefunden.');
+[$status, $csv, $csvHeaders] = testRequest('/?lizenzen=1&lizenzexport=1&suche=' . rawurlencode($userName)
+    . '&modell=user&belegung=assigned', $otherCookie);
+httpExpect($status === 200 && str_contains(implode("\n", $csvHeaders), 'Content-Type: text/csv; charset=UTF-8')
+    && str_contains($csv, $licenseProductName) && !str_contains($csv, $userName)
+    && !str_contains($csv, $testLicenseKey) && str_contains($csv, ';user;')
+    && !str_contains($csv, ';device;'), 'Gefilterter CSV-Export ist fehlerhaft oder enthält geschützte Daten.');
+[$status] = testRequest('/?lizenzen=1&lizenzexport=1&modell=ungueltig', $otherCookie);
+httpExpect($status === 400, 'Lizenzexport akzeptierte einen ungültigen Filter.');
+$db->exec('RENAME TABLE license_device_assignments TO test_hidden_license_device_assignments');
+try {
+    [$status, $assignedUserPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+        . '&modell=user&belegung=assigned', $otherCookie);
+    httpExpect($status === 200 && str_contains($assignedUserPage, '1 zugeordnet')
+        && str_contains($assignedUserPage, 'Geräte-Lizenzzuordnungen sind noch nicht eingerichtet'),
+        'Benutzerbelegung ohne Gerätezuordnungstabelle nicht verfügbar oder fehlender Hinweis.');
+} finally {
+    $db->exec('RENAME TABLE test_hidden_license_device_assignments TO license_device_assignments');
+}
+foreach (['belegung=invalid', 'belegung%5B%5D=free'] as $invalidFilter) {
+    [$status] = testRequest('/?lizenzen=1&' . $invalidFilter, $otherCookie);
+    httpExpect($status === 400, 'Ungültiger Belegungsfilter wurde akzeptiert.');
+}
 [$status, $userSearchPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName), $otherCookie);
 httpExpect($status === 200 && str_contains($userSearchPage, htmlspecialchars($userName, ENT_QUOTES, 'UTF-8'))
     && !str_contains($userSearchPage, $userName) && str_contains($userSearchPage, $licenseProductName),
     'Leseberechtigte Suche nach Benutzerkennung oder HTML-Maskierung fehlgeschlagen.');
+[$status, $filteredPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&modell=user&status=active', $otherCookie);
+httpExpect($status === 200 && str_contains($filteredPage, $licenseProductName)
+    && str_contains($filteredPage, 'value="user" selected')
+    && str_contains($filteredPage, 'value="active" selected'),
+    'Kombinierte Lizenzsuche und Filter oder Auswahl fehlgeschlagen.');
+[$status, $filteredPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&modell=device&status=active', $otherCookie);
+httpExpect($status === 200 && str_contains($filteredPage, 'Keine Lizenzbestände gefunden.'),
+    'Modellfilter schloss den gesuchten Benutzerbestand nicht aus.');
+foreach (['modell=invalid', 'status=invalid', 'status%5B%5D=active'] as $invalidFilter) {
+    [$status] = testRequest('/?lizenzen=1&' . $invalidFilter, $otherCookie);
+    httpExpect($status === 400, 'Ungültiger Lizenzfilter wurde akzeptiert.');
+}
+[$status, $noExpiry] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&ablauf_bis=2025-12-31', $otherCookie);
+httpExpect($status === 200 && str_contains($noExpiry, 'Keine Lizenzbestände gefunden.'),
+    'Ein Bestand ohne Ablaufdatum wurde beim Datumsfilter angezeigt.');
+foreach ([['2020-01-01', '2020-12-31'], ['2025-01-01', '2025-12-31']] as [$validFrom, $expiresOn]) {
+    [$status] = testRequest('/?lizenzen=1', $cookie, [
+        'csrf' => testCsrf($licensePage), 'action' => 'append_license_period',
+        'pool_id' => (string) $userPoolId, 'valid_from' => $validFrom,
+        'expires_on' => $expiresOn, 'renewal_cycle' => 'annual',
+    ]);
+    httpExpect($status === 303, 'Laufzeit für Datumsfiltertest konnte nicht angelegt werden.');
+}
+[$status, $datePage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&modell=user&status=expired&ablauf_ab=2025-12-31&ablauf_bis=2025-12-31&belegung=assigned', $otherCookie);
+httpExpect($status === 200 && str_contains($datePage, $licenseProductName)
+    && str_contains($datePage, 'name="ablauf_ab" value="2025-12-31"')
+    && str_contains($datePage, 'name="ablauf_bis" value="2025-12-31"'),
+    'Kombinierter Datumsfilter, einschließlich Grenztag oder Formularwerte fehlgeschlagen.');
+[$status, $oldPeriodPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&ablauf_ab=2020-01-01&ablauf_bis=2020-12-31', $otherCookie);
+httpExpect($status === 200 && str_contains($oldPeriodPage, 'Keine Lizenzbestände gefunden.'),
+    'Ein älteres Ablaufdatum statt der neuesten Laufzeit wurde berücksichtigt.');
+foreach (['ablauf_ab=2025-02-30', 'ablauf_bis%5B%5D=2025-12-31',
+    'ablauf_ab=2025-12-31&ablauf_bis=2025-01-01'] as $invalidFilter) {
+    [$status] = testRequest('/?lizenzen=1&' . $invalidFilter, $otherCookie);
+    httpExpect($status === 400, 'Ungültiger Ablaufdatumsfilter wurde akzeptiert.');
+}
+[$status, $expiredSoonPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&ablauf_in_tagen=30', $otherCookie);
+httpExpect($status === 200 && str_contains($expiredSoonPage, 'Keine Lizenzbestände gefunden.'),
+    'Bereits abgelaufener Bestand erschien im Zeitraumfilter.');
+$soon = (new DateTimeImmutable('today'))->modify('+2 days')->format('Y-m-d');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'append_license_period',
+    'pool_id' => (string) $userPoolId, 'valid_from' => $soon, 'expires_on' => $soon, 'renewal_cycle' => 'manual',
+]);
+httpExpect($status === 303, 'Laufzeit für den Zeitraumfilter konnte nicht angelegt werden.');
+[$status, $soonPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&modell=user&status=planned&belegung=assigned&ablauf_in_tagen=2', $otherCookie);
+httpExpect($status === 200 && !str_contains($soonPage, 'Keine Lizenzbestände gefunden.')
+    && str_contains($soonPage, 'name="ablauf_in_tagen" min="0" max="9999" step="1" value="2"'),
+    'Kombinierter Zeitraumfilter einschließlich Grenztag fehlgeschlagen.');
+[$status, $tooSoonPage] = testRequest('/?lizenzen=1&suche=' . rawurlencode($userName)
+    . '&ablauf_in_tagen=1', $otherCookie);
+httpExpect($status === 200 && str_contains($tooSoonPage, 'Keine Lizenzbestände gefunden.'),
+    'Ein Ablauf außerhalb des Zeitraums wurde angezeigt.');
+foreach (['ablauf_in_tagen=-1', 'ablauf_in_tagen=1.5', 'ablauf_in_tagen=10000',
+    'ablauf_in_tagen%5B%5D=2'] as $invalidFilter) {
+    [$status] = testRequest('/?lizenzen=1&' . $invalidFilter, $otherCookie);
+    httpExpect($status === 400, 'Ungültiger Zeitraumfilter wurde akzeptiert.');
+}
 [$status] = testRequest('/?lizenzen=1', $cookie, [
     'csrf' => testCsrf($assignmentPage), 'action' => 'assign_license_user',
     'pool_id' => (string) $userPoolId, 'user_name' => strtoupper($userName),
@@ -911,6 +1166,98 @@ $userEvents = $query->fetchAll();
 httpExpect(array_column($userEvents, 'event_type') === ['license_user_assigned', 'license_user_unassigned']
     && !str_contains(json_encode($userEvents, JSON_THROW_ON_ERROR), $secondUserName),
     'Benutzerzuordnung wurde nicht korrekt oder mit Kennung protokolliert.');
+
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'save_license_pool',
+    'product_id' => (string) $licenseProductId, 'license_model' => 'concurrent',
+    'purchased_quantity' => '2', 'status' => 'active',
+]);
+httpExpect($status === 303, 'Concurrent-Lizenzbestand konnte nicht angelegt werden.');
+$query = $db->prepare("SELECT id FROM license_pools WHERE product_id = ? AND license_model = 'concurrent'");
+$query->execute([$licenseProductId]);
+$concurrentPoolId = (int) $query->fetchColumn();
+$baseSearch = '/?lizenzen=1&suche=' . rawurlencode($licenseProductName) . '&modell=concurrent';
+[$status, $unknownPage] = testRequest($baseSearch . '&belegung=free', $otherCookie);
+httpExpect($status === 200 && str_contains($unknownPage, 'Keine Lizenzbestände gefunden.'),
+    'Unbekannte Concurrent-Belegung wurde als frei behandelt.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions', 'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventarrecht konnte nicht entzogen werden.');
+[$status] = testRequest('/?lizenzen=1', $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'save_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'usage_count' => '0',
+]);
+httpExpect($status === 403, 'Concurrent-Belegung ohne Inventar-Leserecht geändert.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventarrecht konnte nicht wiederhergestellt werden.');
+foreach (['-1', '1.5', '1000000000'] as $invalidCount) {
+    [$status] = testRequest('/?lizenzen=1', $cookie, [
+        'csrf' => testCsrf($licensePage), 'action' => 'save_license_concurrent_usage',
+        'pool_id' => (string) $concurrentPoolId, 'usage_count' => $invalidCount,
+    ]);
+    httpExpect($status === 400, 'Ungültige Concurrent-Belegung wurde akzeptiert.');
+}
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'save_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'usage_count' => '0',
+]);
+httpExpect($status === 303, 'Concurrent-Belegung Null konnte nicht gespeichert werden.');
+[$status, $freeConcurrentPage] = testRequest($baseSearch . '&belegung=free', $otherCookie);
+httpExpect($status === 200 && str_contains($freeConcurrentPage, '0 manuell erfasst')
+    && str_contains($freeConcurrentPage, '2 frei'), 'Null wurde nicht als freie Concurrent-Belegung angezeigt.');
+[$status, $concurrentWarning] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'save_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'usage_count' => '3',
+]);
+httpExpect($status === 409 && str_contains($concurrentWarning, 'Concurrent-Platzüberschreitung bestätigen'),
+    'Concurrent-Überschreitung wurde ohne Warnung akzeptiert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($concurrentWarning), 'action' => 'save_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'usage_count' => '3', 'confirm_over_limit' => '1',
+    'confirmed_previous' => '1', 'confirmed_quantity' => '2', 'confirmed_requested' => '3',
+]);
+httpExpect($status === 409, 'Veraltete Concurrent-Bestätigung wurde akzeptiert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($concurrentWarning), 'action' => 'save_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'usage_count' => '4', 'confirm_over_limit' => '1',
+    'confirmed_previous' => '0', 'confirmed_quantity' => '2', 'confirmed_requested' => '3',
+]);
+httpExpect($status === 409, 'Bestätigung wurde für einen anderen Eingabewert akzeptiert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($concurrentWarning), 'action' => 'save_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'usage_count' => '3', 'confirm_over_limit' => '1',
+    'confirmed_previous' => '0', 'confirmed_quantity' => '2', 'confirmed_requested' => '3',
+]);
+httpExpect($status === 303, 'Bestätigte Concurrent-Überschreitung wurde nicht gespeichert.');
+[$status, $overConcurrentPage] = testRequest($baseSearch . '&belegung=over', $otherCookie);
+httpExpect($status === 200 && str_contains($overConcurrentPage, '3 manuell erfasst')
+    && str_contains($overConcurrentPage, '1 überzählig'), 'Concurrent-Überschreitung wird nicht gefiltert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'save_license_pool',
+    'pool_id' => (string) $concurrentPoolId, 'product_id' => (string) $licenseProductId,
+    'license_model' => 'device', 'purchased_quantity' => '2', 'status' => 'active',
+]);
+httpExpect($status === 400, 'Lizenzmodell wurde trotz erfasster Concurrent-Belegung geändert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'clear_license_concurrent_usage',
+    'pool_id' => (string) $concurrentPoolId, 'confirm_clear' => '1',
+]);
+httpExpect($status === 303, 'Concurrent-Belegung konnte nicht entfernt werden.');
+[$status, $unknownPage] = testRequest($baseSearch, $otherCookie);
+httpExpect($status === 200 && str_contains($unknownPage, 'Belegung unbekannt'),
+    'Entfernte Belegung wurde nicht als unbekannt angezeigt.');
+$query = $db->prepare("SELECT event_type, details FROM audit_events WHERE entity_type = 'license_pool'
+    AND entity_id = ? AND event_type IN ('license_concurrent_updated', 'license_concurrent_cleared') ORDER BY sequence");
+$query->execute([(string) $concurrentPoolId]);
+$concurrentEvents = $query->fetchAll();
+httpExpect(array_column($concurrentEvents, 'event_type') === [
+    'license_concurrent_updated', 'license_concurrent_updated', 'license_concurrent_cleared',
+] && str_contains($concurrentEvents[2]['details'], '"previous_count":3'),
+    'Concurrent-Änderungen wurden nicht korrekt protokolliert.');
 
 [$status, $otherPage] = testRequest('/?konten=1', $otherCookie);
 httpExpect($status === 200 && !str_contains($otherPage, 'href="/?neu=1"'),

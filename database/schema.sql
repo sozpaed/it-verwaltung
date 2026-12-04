@@ -162,6 +162,15 @@ CREATE TABLE license_periods (
     CONSTRAINT ck_license_period_dates CHECK (expires_on IS NULL OR expires_on >= valid_from)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE license_concurrent_usage (
+    license_pool_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    usage_count INT UNSIGNED NOT NULL,
+    updated_by BIGINT UNSIGNED NOT NULL,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT fk_license_concurrent_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
+    CONSTRAINT fk_license_concurrent_user FOREIGN KEY (updated_by) REFERENCES app_users(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE license_keys (
     id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
     license_pool_id BIGINT UNSIGNED NOT NULL,

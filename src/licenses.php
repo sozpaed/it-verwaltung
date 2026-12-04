@@ -35,6 +35,18 @@ final class LicenseUserCapacityException extends RuntimeException
     }
 }
 
+final class LicenseConcurrentCapacityException extends RuntimeException
+{
+    public function __construct(
+        public readonly int $poolId,
+        public readonly int $requestedCount,
+        public readonly int $previousCount,
+        public readonly int $quantity
+    ) {
+        parent::__construct('Die gekaufte Platzzahl würde überschritten.');
+    }
+}
+
 function licenseCatalogAvailable(PDO $database): bool
 {
     $count = (int) $database->query(
@@ -62,6 +74,84 @@ function licenseUserAssignmentsAvailable(PDO $database): bool
         "SELECT COUNT(*) FROM information_schema.tables
          WHERE table_schema = DATABASE() AND table_name = 'license_user_assignments'"
     )->fetchColumn() === 1;
+}
+
+function licenseConcurrentUsageAvailable(PDO $database): bool
+{
+    return (int) $database->query(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'license_concurrent_usage'"
+    )->fetchColumn() === 1;
+}
+
+function licenseConcurrentUsage(PDO $database): array
+{
+    $result = [];
+    foreach ($database->query('SELECT license_pool_id, usage_count, updated_at FROM license_concurrent_usage')->fetchAll() as $row) {
+        $result[(int) $row['license_pool_id']] = $row;
+    }
+    return $result;
+}
+
+function changeLicenseConcurrentUsage(
+    PDO $database,
+    int $actorId,
+    int $poolId,
+    ?int $count,
+    ?int $confirmedPrevious = null,
+    ?int $confirmedQuantity = null,
+    ?int $confirmedRequested = null
+): ?int {
+    if (!$database->inTransaction()) {
+        throw new LogicException('Concurrent-Belegung benötigt eine laufende Transaktion.');
+    }
+    if (!licenseCatalogAvailable($database) || !licenseConcurrentUsageAvailable($database)) {
+        throw new RuntimeException('Die Concurrent-Belegung wurde noch nicht eingerichtet.');
+    }
+    requireLicenseManager($database, $actorId);
+    if ($poolId <= 0 || ($count !== null && ($count < 0 || $count > 999999999))) {
+        throw new InvalidArgumentException('Ungültiger Lizenzbestand oder Belegungswert.');
+    }
+    $query = $database->prepare('SELECT license_model, purchased_quantity, status FROM license_pools WHERE id = ? FOR UPDATE');
+    $query->execute([$poolId]);
+    $pool = $query->fetch();
+    if ($pool === false || $pool['license_model'] !== 'concurrent') {
+        throw new InvalidArgumentException('Concurrent-Lizenzbestand wurde nicht gefunden.');
+    }
+    if ($count !== null && $pool['status'] !== 'active') {
+        throw new InvalidArgumentException('Nur aktive Lizenzbestände können eine neue Belegung erhalten.');
+    }
+    $query = $database->prepare('SELECT usage_count FROM license_concurrent_usage WHERE license_pool_id = ? FOR UPDATE');
+    $query->execute([$poolId]);
+    $current = $query->fetchColumn();
+    $previous = $current === false ? -1 : (int) $current;
+    if ($count === null) {
+        if ($previous === -1) {
+            throw new InvalidArgumentException('Es ist keine Belegung erfasst.');
+        }
+        $database->prepare('DELETE FROM license_concurrent_usage WHERE license_pool_id = ?')->execute([$poolId]);
+        return $previous;
+    }
+    $quantity = (int) $pool['purchased_quantity'];
+    if ($quantity < 1) {
+        throw new RuntimeException('Die Platzzahl des Lizenzbestands ist ungültig.');
+    }
+    if ($count > $quantity && ($confirmedPrevious !== $previous || $confirmedQuantity !== $quantity
+        || $confirmedRequested !== $count)) {
+        throw new LicenseConcurrentCapacityException($poolId, $count, $previous, $quantity);
+    }
+    if ($previous === -1) {
+        $database->prepare(
+            'INSERT INTO license_concurrent_usage (license_pool_id, usage_count, updated_by, updated_at)
+             VALUES (?, ?, ?, UTC_TIMESTAMP(6))'
+        )->execute([$poolId, $count, $actorId]);
+    } else {
+        $database->prepare(
+            'UPDATE license_concurrent_usage SET usage_count = ?, updated_by = ?, updated_at = UTC_TIMESTAMP(6)
+             WHERE license_pool_id = ?'
+        )->execute([$count, $actorId, $poolId]);
+    }
+    return $previous === -1 ? null : $previous;
 }
 
 function requireLicenseUserAssignments(PDO $database): void
@@ -615,6 +705,13 @@ function saveLicensePool(PDO $database, array $input, mixed $actorId, ?int $pool
         }
         if ((int) $existingPool['product_id'] !== $values['product_id']
                 || $existingPool['license_model'] !== $values['license_model']) {
+            if (licenseConcurrentUsageAvailable($database)) {
+                $usage = $database->prepare('SELECT license_pool_id FROM license_concurrent_usage WHERE license_pool_id = ? FOR UPDATE');
+                $usage->execute([$poolId]);
+                if ($usage->fetchColumn() !== false) {
+                    throw new InvalidArgumentException('Produkt und Lizenzmodell können mit erfasster Concurrent-Belegung nicht geändert werden. Bitte zuerst die Belegung entfernen.');
+                }
+            }
             foreach ([
                 'license_device_assignments' => licenseDeviceAssignmentsAvailable($database),
                 'license_user_assignments' => licenseUserAssignmentsAvailable($database),
@@ -766,6 +863,49 @@ function licensePools(PDO $database, string $search = ''): array
     return $query->fetchAll();
 }
 
+function licenseMetadataCsv(array $pools): string
+{
+    $stream = fopen('php://temp', 'w+');
+    if ($stream === false) {
+        throw new RuntimeException('CSV-Ausgabe konnte nicht erstellt werden.');
+    }
+    try {
+        $columns = [
+            'id' => 'Bestands-ID', 'product_name' => 'Produkt', 'publisher' => 'Hersteller',
+            'license_model' => 'Lizenzmodell', 'purchased_quantity' => 'Gekaufte Plätze',
+            'status' => 'Status', 'supplier' => 'Lieferant', 'purchase_date' => 'Kaufdatum',
+            'purchase_price' => 'Kaufpreis', 'contract_reference' => 'Vertragsreferenz',
+            'valid_from' => 'Gültig ab', 'expires_on' => 'Ablaufdatum', 'renewal_cycle' => 'Verlängerung',
+        ];
+        if (fwrite($stream, "\xEF\xBB\xBF") !== 3
+            || fputcsv($stream, array_values($columns), ';', '"', '') === false) {
+            throw new RuntimeException('CSV-Ausgabe konnte nicht geschrieben werden.');
+        }
+        foreach ($pools as $pool) {
+            $values = [];
+            foreach (array_keys($columns) as $column) {
+                if (!array_key_exists($column, $pool)) {
+                    throw new RuntimeException('Bestandsmetadaten für den CSV-Export sind unvollständig.');
+                }
+                $value = (string) ($pool[$column] ?? '');
+                if (preg_match('/\A(?:[\t\r\n]|[\x00-\x20]*[=+\-@])/', $value) === 1) {
+                    $value = "'" . $value;
+                }
+                $values[] = $value;
+            }
+            if (fputcsv($stream, $values, ';', '"', '') === false) {
+                throw new RuntimeException('CSV-Ausgabe konnte nicht geschrieben werden.');
+            }
+        }
+        if (!rewind($stream) || ($csv = stream_get_contents($stream)) === false) {
+            throw new RuntimeException('CSV-Ausgabe konnte nicht gelesen werden.');
+        }
+        return $csv;
+    } finally {
+        fclose($stream);
+    }
+}
+
 function licenseModelLabels(): array
 {
     return [
@@ -805,4 +945,102 @@ function licensePoolStatusLabel(array $pool, ?DateTimeImmutable $today = null): 
         return 'Abgelaufen';
     }
     return 'Aktiv';
+}
+
+function filterLicensePools(
+    array $pools,
+    string $model,
+    string $status,
+    ?DateTimeImmutable $today = null,
+    ?string $expiresFrom = null,
+    ?string $expiresTo = null,
+    ?int $expiresWithinDays = null
+): array {
+    $statuses = [
+        'active' => ['Aktiv', 'Aktiv (keine Laufzeit erfasst)'],
+        'planned' => ['Geplant'],
+        'expired' => ['Abgelaufen'],
+        'disabled' => ['Stillgelegt'],
+        'archived' => ['Archiviert'],
+    ];
+    if (($model !== '' && !array_key_exists($model, licenseModelLabels()))
+        || ($status !== '' && !array_key_exists($status, $statuses))) {
+        throw new InvalidArgumentException('Ungültiger Lizenzfilter.');
+    }
+    $expiresFrom = dateField(['Ablauf ab' => $expiresFrom ?? ''], 'Ablauf ab', false);
+    $expiresTo = dateField(['Ablauf bis' => $expiresTo ?? ''], 'Ablauf bis', false);
+    if ($expiresFrom !== null && $expiresTo !== null && $expiresFrom > $expiresTo) {
+        throw new InvalidArgumentException('Das Beginn-Datum darf nicht nach dem Enddatum liegen.');
+    }
+    if ($expiresWithinDays !== null && ($expiresWithinDays < 0 || $expiresWithinDays > 9999)) {
+        throw new InvalidArgumentException('Ungültiger Zeitraum für bald ablaufende Lizenzen.');
+    }
+    $today ??= new DateTimeImmutable('today');
+    $todayText = $today->format('Y-m-d');
+    $upcomingEnd = $expiresWithinDays === null ? null : $today->modify('+' . $expiresWithinDays . ' days')->format('Y-m-d');
+    return array_values(array_filter($pools, static fn (array $pool): bool =>
+        ($model === '' || $pool['license_model'] === $model)
+        && ($status === '' || in_array(licensePoolStatusLabel($pool, $today), $statuses[$status], true))
+        && (($expiresFrom === null && $expiresTo === null)
+            || (is_string($pool['expires_on'])
+                && ($expiresFrom === null || $pool['expires_on'] >= $expiresFrom)
+                && ($expiresTo === null || $pool['expires_on'] <= $expiresTo)))
+        && ($upcomingEnd === null || (is_string($pool['expires_on'])
+            && $pool['expires_on'] >= $todayText && $pool['expires_on'] <= $upcomingEnd))
+    ));
+}
+
+function filterLicensePoolsByOccupancy(
+    array $pools,
+    string $occupancy,
+    ?array $deviceAssignments,
+    ?array $userAssignments,
+    ?array $concurrentUsage = null
+): array {
+    if (!in_array($occupancy, ['', 'free', 'assigned', 'over'], true)) {
+        throw new InvalidArgumentException('Ungültiger Belegungsfilter.');
+    }
+    if ($occupancy === '') {
+        return $pools;
+    }
+    return array_values(array_filter($pools, static function (array $pool) use (
+        $occupancy, $deviceAssignments, $userAssignments, $concurrentUsage
+    ): bool {
+        if ($pool['license_model'] === 'concurrent') {
+            $usage = $concurrentUsage[(int) $pool['id']] ?? null;
+            if (!is_array($usage)) {
+                return false;
+            }
+            $count = (int) $usage['usage_count'];
+            $quantity = (int) $pool['purchased_quantity'];
+            if ($quantity < 1) {
+                throw new RuntimeException('Die Platzzahl des Lizenzbestands ist ungültig.');
+            }
+            return match ($occupancy) {
+                'assigned' => $count > 0,
+                'free' => $count < $quantity,
+                'over' => $count > $quantity,
+            };
+        }
+        $assignments = match ($pool['license_model']) {
+            'device', 'site' => $deviceAssignments,
+            'user' => $userAssignments,
+            default => null,
+        };
+        if ($assignments === null) {
+            return false;
+        }
+        $count = count($assignments[(int) $pool['id']] ?? []);
+        if ($occupancy === 'assigned') {
+            return $count > 0;
+        }
+        if ($pool['license_model'] === 'site') {
+            return false;
+        }
+        if ($pool['purchased_quantity'] === null || (int) $pool['purchased_quantity'] < 1) {
+            throw new RuntimeException('Die Platzzahl des Lizenzbestands ist ungültig.');
+        }
+        $quantity = (int) $pool['purchased_quantity'];
+        return $occupancy === 'free' ? $count < $quantity : $count > $quantity;
+    }));
 }

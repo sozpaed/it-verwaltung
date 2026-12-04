@@ -271,6 +271,91 @@ vorbehalten und werden im Sicherheitsprotokoll festgehalten. Lizenzschlüssel
 werden im nächsten Abschnitt behandelt. Geplante und abgelaufene Laufzeiten werden in der Übersicht aus
 dem jeweils neuesten Zeitraum abgeleitet; Benachrichtigungen oder
 Dashboard-Erinnerungen sind noch nicht enthalten.
+Die Suche lässt sich mit Filtern nach Lizenzmodell, Status und Ablaufdatum
+kombinieren. Beim Ablaufzeitraum sind beide Grenzen einschließlich; Bestände
+ohne Ablaufdatum der neuesten Laufzeit erscheinen nur ohne Datumsfilter.
+„Ablauf innerhalb von Tagen“ findet Abläufe von heute bis einschließlich des
+angegebenen Tages (0 bis 9999 Tage); abgelaufene Bestände sind ausgeschlossen.
+Der Filter gilt für alle Status und wird mit den anderen Filtern kombiniert.
+Er versendet keine Hinweise und ersetzt keine Dashboard-Erinnerung.
+„Aktiv“ umfasst auch aktive Bestände ohne erfasste Laufzeit; stillgelegte und
+archivierte Bestände behalten unabhängig von der Laufzeit ihren Status.
+Der Belegungsfilter zeigt bei Geräte- und Benutzerlizenzen Bestände mit
+freien Plätzen, mindestens einer aktiven Zuordnung oder überschrittener
+Platzzahl. Standortlizenzen sind unbegrenzt und erscheinen nur unter
+„Mindestens eine Zuordnung“. Die Kategorien können sich überschneiden.
+Concurrent-Lizenzen werden anhand der zuletzt manuell erfassten Belegung
+ausgewertet. Ohne erfassten Wert ist die Belegung unbekannt und wird nicht
+gefiltert. Installationslizenzen sowie Bestände mit noch nicht eingerichteter
+Zuordnungstabelle werden nicht ausgewertet; die Übersicht weist darauf hin.
+
+Inventar-Leseberechtigte können die mit den aktuellen Formularwerten gefilterten
+Bestände als UTF-8-CSV exportieren. Enthalten sind Bestandsmetadaten und die
+neueste Laufzeit; Schlüssel, Zuordnungen, Bemerkungen und frühere Laufzeiten
+fehlen. Der Export ist keine Datensicherung und keine Importvorlage.
+Formelähnliche Zellwerte erhalten zum Schutz beim Öffnen in
+Tabellenprogrammen ein vorangestelltes Apostroph.
+
+### Lizenzmetadaten-Erstimport
+
+Ein Lizenzverwalter mit Inventar-Leserecht kann Produkte und Bestände über zwei
+UTF-8-CSV-Dateien mit Semikolon importieren. Der Katalog muss bei der Vorschau
+und beim Speichern leer sein. Wiederholungen und Ergänzungsimporte sind nicht
+möglich. Nach vollständiger Prüfung zeigt die Anwendung alle Angaben zur
+Bestätigung; beim Speichern werden die Dateien erneut geprüft und alle Daten
+einschließlich Protokollierung gemeinsam übernommen oder zurückgerollt.
+Die Vorschau ist 30 Minuten gültig. Je Datei sind höchstens 512 KiB und 250
+Datensätze zulässig. Keine Lizenzschlüssel in die Dateien aufnehmen.
+
+Die erste Datei enthält aktive Produkte:
+```csv
+import_id;name;publisher
+p1;Beispielsoftware;Beispielhersteller
+```
+
+Die zweite Datei referenziert die Produkt-Import-ID:
+```csv
+import_id;product_import_id;license_model;purchased_quantity;supplier;purchase_date;purchase_price;contract_reference;status;valid_from;expires_on;renewal_cycle
+l1;p1;device;10;;;;;active;2026-01-01;2026-12-31;annual
+```
+Import-IDs sind je Datei eindeutig, 1 bis 64 Zeichen lang und bestehen aus
+Buchstaben, Ziffern, Punkt, Unterstrich oder Bindestrich; das erste Zeichen
+muss ein Buchstabe oder eine Ziffer sein. Die Import-IDs dienen nur der
+Verknüpfung während dieses Imports und werden
+nicht als dauerhafte Kennungen gespeichert. Lizenzmodelle sind `device`,
+`installation`, `user`, `concurrent` oder `site`; bei `site` bleibt die
+Platzzahl leer, sonst ist sie eine positive ganze Zahl. Status ist `active`
+oder `disabled`. Lieferant, Kaufdatum, Kaufpreis und Vertragsreferenz sind
+optional. Datumsangaben verwenden `JJJJ-MM-TT`. Für eine Laufzeit sind
+`valid_from` und `renewal_cycle` erforderlich; `expires_on` ist optional.
+Verlängerung ist `manual`, `monthly`, `annual` oder `other`. Ohne Laufzeit
+bleiben alle drei Laufzeitfelder leer. Es wird höchstens eine Laufzeit pro
+Bestand importiert; Zuordnungen, Schlüssel und Bemerkungen bleiben außen vor.
+
+### Manuelle Concurrent-Belegung
+
+Neue Datenbanken enthalten die Tabelle bereits. Bei bestehenden Datenbanken
+Lizenzberechtigungen und Katalog migrieren, eine Sicherung erstellen und
+Anwendung sowie alle weiteren Schreiber stoppen; danach einmalig ausführen:
+
+```powershell
+php bin\migrate-license-concurrent-usage.php --wartungsmodus-bestaetigt
+```
+
+Die additive Migration erstellt eine Tabelle und verweigert Wiederholung.
+Nach einem Fehler den Tabellenzustand prüfen. Ohne Tabelle bleibt der
+Lizenzkatalog nutzbar, die Concurrent-Belegung ist nicht verfügbar.
+
+Ein Lizenzverwalter mit Inventar-Leserecht kann eine Zahl manuell erfassen.
+Ohne Eingabe ist die Belegung unbekannt, nicht null. Das ist keine
+Live-Nutzungsüberwachung; der Zeitpunkt der letzten Erfassung wird angezeigt.
+Überschreitungen müssen bestätigt werden; bei Änderungen des bisherigen Werts
+oder der Platzzahl erfolgt eine erneute Warnung. Änderungen und das Entfernen
+werden mit altem und neuem Wert im Sicherheitsprotokoll erfasst. Entfernen
+setzt den Wert auf unbekannt und ist auch bei stillgelegten oder archivierten
+Beständen möglich. Produkt oder Modell können bei erfasster Belegung erst nach
+deren Entfernung geändert werden. Eine Reduzierung der gekauften Menge kann
+nachträglich eine Überschreitung erzeugen.
 
 ### Geräte-Lizenzzuordnungen
 

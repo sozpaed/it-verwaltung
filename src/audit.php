@@ -46,6 +46,9 @@ const AUDIT_EVENT_TYPES = [
     'license_device_unassigned',
     'license_user_assigned',
     'license_user_unassigned',
+    'license_concurrent_updated',
+    'license_concurrent_cleared',
+    'license_metadata_imported',
 ];
 
 function auditKey(): string

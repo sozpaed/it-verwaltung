@@ -27,6 +27,7 @@ require_once dirname(__DIR__) . '/src/two-factor.php';
 require_once dirname(__DIR__) . '/src/totp-key.php';
 require_once dirname(__DIR__) . '/src/audit.php';
 require_once dirname(__DIR__) . '/src/licenses.php';
+require_once dirname(__DIR__) . '/src/license-import.php';
 
 function h(string $value): string
 {
@@ -75,6 +76,7 @@ try {
     $licenseKeyStorageAvailable = licenseKeyStorageAvailable($db);
     $licenseDeviceAssignmentsAvailable = licenseDeviceAssignmentsAvailable($db);
     $licenseUserAssignmentsAvailable = licenseUserAssignmentsAvailable($db);
+    $licenseConcurrentUsageAvailable = licenseConcurrentUsageAvailable($db);
     $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
     $numberingLockAvailable = inventoryNumberingLockAvailable($db);
     $plannedDeviceColumnsAvailable = inventoryPlannedDeviceFieldsAvailable($db);
@@ -141,6 +143,7 @@ $twoFactorComplete = ($_SESSION['two_factor_complete'] ?? false) === true;
 $canDisplayLicenseKeys = $user !== null && licenseKeyAccessAllowed($user, $twoFactorComplete);
 $error = '';
 $licenseAssignmentWarning = null;
+$licenseConcurrentWarning = null;
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!is_string($_POST['csrf'] ?? null) || !hash_equals($_SESSION['csrf'], $_POST['csrf'])) {
         http_response_code(400);
@@ -265,6 +268,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'save_license_product', 'save_license_pool', 'append_license_period', 'archive_license_pool',
             'store_license_key', 'revoke_license_key', 'assign_license_device', 'unassign_license_device',
             'assign_license_user', 'unassign_license_user',
+            'save_license_concurrent_usage', 'clear_license_concurrent_usage',
+            'preview_license_import', 'confirm_license_import', 'cancel_license_import',
         ], true)) {
             if (!$licensePermissionsAvailable) {
                 http_response_code(503);
@@ -275,20 +280,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     http_response_code(503);
                     exit('Die Geräte-Lizenzzuordnungen sind noch nicht eingerichtet.');
                 }
-                if (in_array($action, ['assign_license_user', 'unassign_license_user'], true)) {
-                    if (!$inventoryAccessPermissionsAvailable || !$licenseUserAssignmentsAvailable) {
-                        http_response_code(503);
-                        exit('Die Benutzer-Lizenzzuordnungen sind noch nicht eingerichtet.');
-                    }
-                    if (!$canReadInventory) {
-                        http_response_code(403);
-                        exit('Für Benutzer-Lizenzzuordnungen ist das Inventar-Leserecht erforderlich.');
-                    }
-                }
                 if (!$canReadInventory) {
                     http_response_code(403);
                     exit('Für Geräte-Lizenzzuordnungen ist das Inventar-Leserecht erforderlich.');
                 }
+            }
+            if (in_array($action, ['assign_license_user', 'unassign_license_user'], true)) {
+                if (!$inventoryAccessPermissionsAvailable || !$licenseUserAssignmentsAvailable) {
+                    http_response_code(503);
+                    exit('Die Benutzer-Lizenzzuordnungen sind noch nicht eingerichtet.');
+                }
+                if (!$canReadInventory) {
+                    http_response_code(403);
+                    exit('Für Benutzer-Lizenzzuordnungen ist das Inventar-Leserecht erforderlich.');
+                }
+            }
+            if (in_array($action, ['save_license_concurrent_usage', 'clear_license_concurrent_usage'], true)) {
+                if (!$licenseConcurrentUsageAvailable || !$inventoryAccessPermissionsAvailable) {
+                    http_response_code(503);
+                    exit('Die Concurrent-Belegung ist noch nicht eingerichtet.');
+                }
+                if (!$canReadInventory) {
+                    http_response_code(403);
+                    exit('Für Concurrent-Belegung ist das Inventar-Leserecht erforderlich.');
+                }
+            }
+            if (in_array($action, ['preview_license_import', 'confirm_license_import', 'cancel_license_import'], true)
+                && !$canReadInventory) {
+                http_response_code(403);
+                exit('Für den Lizenzimport ist das Inventar-Leserecht erforderlich.');
             }
             if (!$licenseCatalogAvailable) {
                 http_response_code(503);
@@ -542,6 +562,52 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
             redirectTo('/?lizenzen=1&gespeichert=1');
         }
+        if ($action === 'preview_license_import') {
+            unset($_SESSION['license_import_preview']);
+            $files = [];
+            foreach (['products_csv', 'pools_csv'] as $name) {
+                $upload = $_FILES[$name] ?? null;
+                if (!is_array($upload) || ($upload['error'] ?? null) !== UPLOAD_ERR_OK
+                    || !is_string($upload['tmp_name'] ?? null) || !is_uploaded_file($upload['tmp_name'])
+                    || !is_int($upload['size'] ?? null) || $upload['size'] > 524288) {
+                    throw new InvalidArgumentException('Bitte beide CSV-Dateien mit höchstens 512 KiB auswählen.');
+                }
+                $content = file_get_contents($upload['tmp_name']);
+                if ($content === false || strlen($content) !== $upload['size']) {
+                    throw new RuntimeException('Die hochgeladene CSV-Datei konnte nicht vollständig gelesen werden.');
+                }
+                $files[$name] = $content;
+            }
+            $import = validateLicenseImport($files['products_csv'], $files['pools_csv']);
+            validateLicenseImportProductIdentities($db, $import['products']);
+            if ($db->query('SELECT id FROM software_products LIMIT 1')->fetch() !== false
+                || $db->query('SELECT id FROM license_pools LIMIT 1')->fetch() !== false) {
+                throw new InvalidArgumentException('Der Lizenzkatalog muss für den Erstimport leer sein.');
+            }
+            $_SESSION['license_import_preview'] = [
+                'actor' => (int) $user['id'], 'created' => time(), 'nonce' => bin2hex(random_bytes(32)),
+                'products' => $files['products_csv'], 'pools' => $files['pools_csv'],
+            ];
+            redirectTo('/?lizenzen=1&importvorschau=1');
+        }
+        if ($action === 'confirm_license_import') {
+            $preview = $_SESSION['license_import_preview'] ?? null;
+            if (!is_array($preview) || ($preview['actor'] ?? null) !== (int) $user['id']
+                || !is_int($preview['created'] ?? null) || time() - $preview['created'] > 1800
+                || !is_string($preview['nonce'] ?? null) || !is_string($_POST['import_nonce'] ?? null)
+                || !hash_equals($preview['nonce'], $_POST['import_nonce'])
+                || !is_string($preview['products'] ?? null) || !is_string($preview['pools'] ?? null)) {
+                unset($_SESSION['license_import_preview']);
+                throw new InvalidArgumentException('Die Importvorschau ist abgelaufen. Bitte Dateien erneut prüfen.');
+            }
+            importInitialLicenseMetadata($db, (int) $user['id'], $preview['products'], $preview['pools']);
+            unset($_SESSION['license_import_preview']);
+            redirectTo('/?lizenzen=1&importiert=1');
+        }
+        if ($action === 'cancel_license_import') {
+            unset($_SESSION['license_import_preview']);
+            redirectTo('/?lizenzen=1');
+        }
         if ($action === 'save_license_pool') {
             $poolId = settingId($_POST['pool_id'] ?? null);
             auditTransaction(
@@ -643,6 +709,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 )
             );
             redirectTo('/?lizenzen=1&benutzer_zuordnung_entfernt=1');
+        }
+        if (in_array($action, ['save_license_concurrent_usage', 'clear_license_concurrent_usage'], true)) {
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $clear = $action === 'clear_license_concurrent_usage';
+            $count = null;
+            $confirmedPrevious = null;
+            $confirmedQuantity = null;
+            $confirmedRequested = null;
+            if ($clear) {
+                if (($_POST['confirm_clear'] ?? null) !== '1') {
+                    throw new InvalidArgumentException('Bitte das Entfernen der Belegung bestätigen.');
+                }
+            } else {
+                $countText = field($_POST, 'usage_count', 9);
+                if (!preg_match('/\A(?:0|[1-9][0-9]{0,8})\z/', $countText)) {
+                    throw new InvalidArgumentException('Ungültiger Belegungswert.');
+                }
+                $count = (int) $countText;
+                if (isset($_POST['confirm_over_limit'])) {
+                    if ($_POST['confirm_over_limit'] !== '1') {
+                        throw new InvalidArgumentException('Ungültige Bestätigung der Platzüberschreitung.');
+                    }
+                    $confirmedPrevious = filter_var($_POST['confirmed_previous'] ?? null, FILTER_VALIDATE_INT,
+                        ['options' => ['min_range' => -1, 'max_range' => 999999999]]);
+                    $confirmedQuantity = filter_var($_POST['confirmed_quantity'] ?? null, FILTER_VALIDATE_INT,
+                        ['options' => ['min_range' => 1]]);
+                    $confirmedRequested = filter_var($_POST['confirmed_requested'] ?? null, FILTER_VALIDATE_INT,
+                        ['options' => ['min_range' => 0, 'max_range' => 999999999]]);
+                    if ($confirmedPrevious === false || $confirmedQuantity === false || $confirmedRequested === false) {
+                        throw new InvalidArgumentException('Ungültige Bestätigung der Platzüberschreitung.');
+                    }
+                }
+            }
+            auditTransaction(
+                $db,
+                fn () => changeLicenseConcurrentUsage(
+                    $db, (int) $user['id'], $poolId, $count, $confirmedPrevious, $confirmedQuantity, $confirmedRequested
+                ),
+                fn (?int $previous) => auditAppendEvent(
+                    $db, (int) $user['id'], $clear ? 'license_concurrent_cleared' : 'license_concurrent_updated',
+                    ['previous_count' => $previous, 'new_count' => $count], null, 'license_pool', (string) $poolId
+                )
+            );
+            redirectTo('/?lizenzen=1&concurrent_gespeichert=1');
         }
         if ($action === 'store_license_key') {
             $poolId = settingId($_POST['pool_id'] ?? null, true);
@@ -841,6 +951,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         http_response_code(403);
         exit('Diese Aktion ist nicht erlaubt.');
+    } catch (LicenseConcurrentCapacityException $exception) {
+        $licenseConcurrentWarning = $exception;
+        $error = 'Die gekaufte Platzzahl würde überschritten. Bitte die Belegung unten prüfen und bestätigen.';
+        http_response_code(409);
     } catch (LicenseDeviceCapacityException|LicenseUserCapacityException $exception) {
         $licenseAssignmentWarning = $exception;
         $error = 'Die gekaufte Platzzahl würde überschritten. Bitte die Zuordnung unten prüfen und bestätigen.';
@@ -854,7 +968,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } catch (PDOException $exception) {
         $licenseAction = str_starts_with($action, 'save_license_') || str_starts_with($action, 'append_license_')
             || str_starts_with($action, 'archive_license_') || str_ends_with($action, '_license_key')
-            || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user');
+            || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user')
+            || str_ends_with($action, '_license_import');
         error_log(($licenseAction ? 'Lizenzverwaltung: ' : '')
             . $exception->getMessage());
         $error = $exception->getCode() === '23000'
@@ -862,12 +977,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ? 'Raumname oder Raumkürzel ist bereits vergeben.'
                 : (in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)
                 ? 'Die Inventareinstellung ist bereits vorhanden oder wird noch verwendet.'
+                : ($action === 'confirm_license_import'
+                ? 'Der Lizenzimport verletzt eine Datenbankregel; es wurde nichts übernommen.'
                 : ($action === 'save_license_product'
                 ? 'Dieses Softwareprodukt mit diesem Herausgeber ist bereits vorhanden.'
                 : (in_array($action, ['save_license_pool', 'append_license_period', 'archive_license_pool'], true)
                 ? 'Der Lizenzbestand oder die Laufzeit ist bereits vorhanden oder verletzt eine Datenbankregel.'
                 : ($action === 'create_user' ? 'Das Benutzerkonto konnte nicht angelegt werden; der Benutzername ist möglicherweise bereits vergeben.'
-                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.')))))
+                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.'))))))
             : 'Datenbankfehler. Bitte das Serverprotokoll prüfen.';
         http_response_code(400);
     } catch (RuntimeException $exception) {
@@ -875,7 +992,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             || str_starts_with($action, 'append_license_')
             || str_starts_with($action, 'archive_license_')
             || str_ends_with($action, '_license_key')
-            || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user');
+            || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user')
+            || str_ends_with($action, '_license_import');
         $licenseKeyAction = str_ends_with($action, '_license_key');
         error_log(($licenseAction ? 'Lizenzverwaltung: ' : '2FA- oder Kontofehler: ')
             . $exception->getMessage());
@@ -1082,6 +1200,20 @@ $showLicenses = $licenseReadRequested && $id === null && !isset($_GET['neu'])
     && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
     && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
     && $settingKind === null;
+if (isset($_GET['lizenzexport'])) {
+    if ($user === null) {
+        http_response_code(403);
+        exit('Anmeldung erforderlich.');
+    }
+    if (!$showLicenses) {
+        http_response_code(400);
+        exit('Ungültiger Lizenzexport.');
+    }
+    if (!$licenseCatalogAvailable) {
+        http_response_code(503);
+        exit('Der Lizenzkatalog ist noch nicht eingerichtet.');
+    }
+}
 $showDashboard = $id === null && !isset($_GET['geraete']) && !isset($_GET['neu'])
     && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
     && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
@@ -1089,14 +1221,23 @@ $showDashboard = $id === null && !isset($_GET['geraete']) && !isset($_GET['neu']
 $labelRows = [];
 $labelsAvailable = false;
 $licenseSearch = '';
+$licenseModelFilter = '';
+$licenseStatusFilter = '';
+$licenseOccupancyFilter = '';
+$licenseExpiresFrom = null;
+$licenseExpiresTo = null;
+$licenseExpiresWithin = '';
 $licenseProductRows = [];
 $licensePoolRows = [];
 $licensePeriodsByPool = [];
 $licenseKeyRecordsByPool = [];
 $licenseAssignmentsByPool = [];
 $licenseUserAssignmentsByPool = [];
+$licenseConcurrentUsageByPool = [];
 $licenseAssignmentDevices = [];
 $deviceLicenseRows = [];
+$licenseImportPreview = null;
+$licenseImportNonce = '';
 if ($user !== null) {
     if ($device && $licenseCatalogAvailable && $licenseDeviceAssignmentsAvailable) {
         try {
@@ -1134,18 +1275,39 @@ if ($user !== null) {
     }
     if ($showLicenses && $licenseCatalogAvailable) {
         try {
+            $preview = $_SESSION['license_import_preview'] ?? null;
+            if (is_array($preview) && is_int($preview['created'] ?? null) && time() - $preview['created'] > 1800) {
+                unset($_SESSION['license_import_preview']);
+                $preview = null;
+            }
+            if ($canManageLicenses && isset($_GET['importvorschau']) && is_array($preview)
+                && ($preview['actor'] ?? null) === (int) $user['id']
+                && is_int($preview['created'] ?? null) && time() - $preview['created'] <= 1800
+                && is_string($preview['nonce'] ?? null) && is_string($preview['products'] ?? null)
+                && is_string($preview['pools'] ?? null)) {
+                $licenseImportPreview = validateLicenseImport($preview['products'], $preview['pools']);
+                $licenseImportNonce = $preview['nonce'];
+            }
             $licenseSearch = field($_GET, 'suche', 150, false);
+            $licenseModelFilter = field($_GET, 'modell', 20, false);
+            $licenseStatusFilter = field($_GET, 'status', 20, false);
+            $licenseOccupancyFilter = field($_GET, 'belegung', 20, false);
+            $licenseExpiresFrom = dateField($_GET, 'ablauf_ab', false);
+            $licenseExpiresTo = dateField($_GET, 'ablauf_bis', false);
+            $licenseExpiresWithin = field($_GET, 'ablauf_in_tagen', 4, false);
+            if ($licenseExpiresWithin !== '' && !preg_match('/\A(?:0|[1-9][0-9]{0,3})\z/', $licenseExpiresWithin)) {
+                throw new InvalidArgumentException('Ungültiger Zeitraum für bald ablaufende Lizenzen.');
+            }
             $licenseProductRows = licenseProducts($db);
-            $licensePoolRows = licensePools($db, $licenseSearch);
+            $licensePoolRows = filterLicensePools(
+                licensePools($db, $licenseSearch), $licenseModelFilter, $licenseStatusFilter,
+                null, $licenseExpiresFrom, $licenseExpiresTo,
+                $licenseExpiresWithin === '' ? null : (int) $licenseExpiresWithin
+            );
             $poolIds = array_map(static fn (array $pool): int => (int) $pool['id'], $licensePoolRows);
             if ($licenseDeviceAssignmentsAvailable) {
                 foreach (licenseDeviceAssignments($db, $poolIds) as $assignment) {
                     $licenseAssignmentsByPool[(int) $assignment['license_pool_id']][] = $assignment;
-                }
-                if ($licenseUserAssignmentsAvailable) {
-                    foreach (licenseUserAssignments($db, $poolIds) as $assignment) {
-                        $licenseUserAssignmentsByPool[(int) $assignment['license_pool_id']][] = $assignment;
-                    }
                 }
                 if ($canManageLicenses) {
                     $licenseAssignmentDevices = $db->query(
@@ -1153,6 +1315,29 @@ if ($user !== null) {
                     )->fetchAll();
                 }
             }
+            if ($licenseUserAssignmentsAvailable) {
+                foreach (licenseUserAssignments($db, $poolIds) as $assignment) {
+                    $licenseUserAssignmentsByPool[(int) $assignment['license_pool_id']][] = $assignment;
+                }
+            }
+            if ($licenseConcurrentUsageAvailable) {
+                $licenseConcurrentUsageByPool = licenseConcurrentUsage($db);
+            }
+            $licensePoolRows = filterLicensePoolsByOccupancy(
+                $licensePoolRows,
+                $licenseOccupancyFilter,
+                $licenseDeviceAssignmentsAvailable ? $licenseAssignmentsByPool : null,
+                $licenseUserAssignmentsAvailable ? $licenseUserAssignmentsByPool : null,
+                $licenseConcurrentUsageAvailable ? $licenseConcurrentUsageByPool : null
+            );
+            if (isset($_GET['lizenzexport'])) {
+                $csv = licenseMetadataCsv($licensePoolRows);
+                header('Content-Type: text/csv; charset=UTF-8');
+                header('Content-Disposition: attachment; filename="lizenzbestaende.csv"');
+                echo $csv;
+                exit;
+            }
+            $poolIds = array_map(static fn (array $pool): int => (int) $pool['id'], $licensePoolRows);
             foreach (licensePeriods($db) as $period) {
                 $licensePeriodsByPool[(int) $period['license_pool_id']][] = $period;
             }
@@ -1163,7 +1348,7 @@ if ($user !== null) {
             }
         } catch (InvalidArgumentException $exception) {
             http_response_code(400);
-            exit('Ungültiger Suchbegriff.');
+            exit('Ungültiger Suchbegriff oder Lizenzfilter.');
         } catch (PDOException|RuntimeException $exception) {
             error_log('Lizenzübersicht: ' . $exception->getMessage());
             http_response_code(503);
@@ -1356,9 +1541,35 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <?php if (isset($_GET['zuordnung_entfernt'])): ?><p role="status">Die Gerätezuordnung wurde entfernt.</p><?php endif ?>
 <?php if (isset($_GET['benutzer_zugeordnet'])): ?><p role="status">Die Benutzerkennung wurde dem Lizenzbestand zugeordnet.</p><?php endif ?>
 <?php if (isset($_GET['benutzer_zuordnung_entfernt'])): ?><p role="status">Die Benutzerzuordnung wurde entfernt.</p><?php endif ?>
+<?php if (isset($_GET['concurrent_gespeichert'])): ?><p role="status">Die Concurrent-Belegung wurde aktualisiert.</p><?php endif ?>
 <?php if (!$licenseCatalogAvailable): ?>
 <p class="error" role="status">Der Lizenzkatalog ist noch nicht eingerichtet. Die Tabellenmigration muss zuerst im Wartungsmodus ausgeführt werden.</p>
 <?php else: ?>
+<?php if (isset($_GET['importiert'])): ?><p role="status">Lizenzmetadaten wurden importiert.</p><?php endif ?>
+<?php if ($canManageLicenses): ?>
+<details><summary>Lizenzmetadaten-Erstimport</summary>
+<p>Nur für einen leeren Lizenzkatalog. Zwei UTF-8-CSV-Dateien gemäß Anleitung, höchstens 250 Datensätze und 512 KiB je Datei. Keine Lizenzschlüssel importieren.</p>
+<form method="post" action="/?lizenzen=1" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="preview_license_import">
+<label>Produkte (CSV) <input type="file" name="products_csv" accept=".csv,text/csv" required></label>
+<label>Lizenzbestände (CSV) <input type="file" name="pools_csv" accept=".csv,text/csv" required></label>
+<button>Dateien prüfen und Vorschau anzeigen</button></form></details>
+<?php if ($licenseImportPreview !== null): ?>
+<section><h3>Importvorschau</h3><p>Bitte alle Angaben prüfen. Es wird nur in einen weiterhin leeren Lizenzkatalog importiert.</p>
+<?php foreach (['products' => 'Produkte', 'pools' => 'Lizenzbestände'] as $kind => $label): ?>
+<h4><?= h($label) ?></h4><div class="table-wrap"><table><thead><tr>
+<?php foreach (array_keys($licenseImportPreview[$kind][0]) as $column): ?><th><?= h($column) ?></th><?php endforeach ?>
+</tr></thead><tbody><?php foreach ($licenseImportPreview[$kind] as $row): ?><tr>
+<?php foreach ($row as $value): ?><td><?= h($value) ?></td><?php endforeach ?></tr><?php endforeach ?>
+</tbody></table></div><?php endforeach ?>
+<form method="post" action="/?lizenzen=1&amp;importvorschau=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="confirm_license_import">
+<input type="hidden" name="import_nonce" value="<?= h($licenseImportNonce) ?>">
+<button>Erstimport verbindlich speichern</button></form>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="cancel_license_import">
+<button>Vorschau verwerfen</button></form></section>
+<?php endif ?><?php endif ?>
 <?php if ($licenseKeyStorageAvailable): ?>
 <p>Schlüssel werden verschlüsselt gespeichert. Die Klartextanzeige erfordert das separate Schlüsselrecht und eine abgeschlossene 2FA. Trage keine Schlüssel in Notiz- oder Vertragsfelder ein.</p>
 <?php else: ?>
@@ -1372,6 +1583,25 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <?php endif ?>
 <?php if (!$licenseUserAssignmentsAvailable): ?>
 <p class="error" role="status">Benutzer-Lizenzzuordnungen sind noch nicht eingerichtet. Führe zuerst die dokumentierte Tabellenmigration aus.</p>
+<?php endif ?>
+<?php if (!$licenseConcurrentUsageAvailable): ?>
+<p class="error" role="status">Die Concurrent-Belegung ist noch nicht eingerichtet. Führe zuerst die dokumentierte Tabellenmigration aus.</p>
+<?php endif ?>
+<?php if ($licenseConcurrentWarning !== null): ?>
+<section role="alert"><h3>Concurrent-Platzüberschreitung bestätigen</h3>
+<p>Lizenzbestand <?= $licenseConcurrentWarning->poolId ?>:
+Die eingegebene Belegung <?= $licenseConcurrentWarning->requestedCount ?> überschreitet
+die gekaufte Platzzahl <?= $licenseConcurrentWarning->quantity ?>.
+Zuvor erfasst: <?= $licenseConcurrentWarning->previousCount < 0 ? 'unbekannt' : $licenseConcurrentWarning->previousCount ?>.</p>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_concurrent_usage">
+<input type="hidden" name="pool_id" value="<?= $licenseConcurrentWarning->poolId ?>">
+<input type="hidden" name="usage_count" value="<?= $licenseConcurrentWarning->requestedCount ?>">
+<input type="hidden" name="confirmed_previous" value="<?= $licenseConcurrentWarning->previousCount ?>">
+<input type="hidden" name="confirmed_quantity" value="<?= $licenseConcurrentWarning->quantity ?>">
+<input type="hidden" name="confirmed_requested" value="<?= $licenseConcurrentWarning->requestedCount ?>">
+<button name="confirm_over_limit" value="1">Platzüberschreitung bestätigen und speichern</button>
+<a href="/?lizenzen=1">Abbrechen</a></form></section>
 <?php endif ?>
 <?php if ($licenseAssignmentWarning !== null): ?>
 <section role="alert">
@@ -1402,7 +1632,29 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <input type="hidden" name="lizenzen" value="1">
 <label>Suche nach Produkt, Herausgeber, Lieferant, Vertragsreferenz<?= $licenseDeviceAssignmentsAvailable ? ', zugeordnetem Gerät (Inventarnummer oder Bezeichnung)' : '' ?><?= $licenseUserAssignmentsAvailable ? ' oder Benutzerkennung' : '' ?>
 <input name="suche" maxlength="150" value="<?= h($licenseSearch) ?>"></label>
-<button>Suchen</button></form>
+<label>Lizenzmodell <select name="modell">
+<option value="">Alle Modelle</option>
+<?php foreach (licenseModelLabels() as $model => $label): ?>
+<option value="<?= h($model) ?>" <?= $licenseModelFilter === $model ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<label>Status <select name="status">
+<option value="">Alle Status</option>
+<?php foreach (['active' => 'Aktiv', 'planned' => 'Geplant', 'expired' => 'Abgelaufen', 'disabled' => 'Stillgelegt', 'archived' => 'Archiviert'] as $statusValue => $statusLabel): ?>
+<option value="<?= h($statusValue) ?>" <?= $licenseStatusFilter === $statusValue ? 'selected' : '' ?>><?= h($statusLabel) ?></option>
+<?php endforeach ?></select></label>
+<label>Ablauf ab <input type="date" name="ablauf_ab" value="<?= h($licenseExpiresFrom ?? '') ?>"></label>
+<label>Ablauf bis <input type="date" name="ablauf_bis" value="<?= h($licenseExpiresTo ?? '') ?>"></label>
+<label>Ablauf innerhalb von Tagen <input type="number" name="ablauf_in_tagen" min="0" max="9999" step="1" value="<?= h($licenseExpiresWithin) ?>"></label>
+<p>Die Datumsfilter gelten für die neueste Laufzeit. „Ablauf innerhalb“ umfasst heute und den letzten angegebenen Tag, aber keine bereits abgelaufenen Bestände. Bestände ohne Ablaufdatum werden bei gesetztem Datumsfilter nicht angezeigt. Datumsfilter werden miteinander kombiniert.</p>
+<label>Belegung <select name="belegung">
+<option value="">Alle Belegungen</option>
+<?php foreach (['free' => 'Freie Plätze', 'assigned' => 'Mindestens eine Zuordnung', 'over' => 'Platzanzahl überschritten'] as $value => $label): ?>
+<option value="<?= h($value) ?>" <?= $licenseOccupancyFilter === $value ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<p>Der Belegungsfilter berücksichtigt Geräte-, Benutzer- und Standortzuordnungen sowie erfasste Concurrent-Belegung. Standortlizenzen sind nur unter „Mindestens eine Zuordnung“ enthalten. Installationslizenzen und nicht erfasste Concurrent-Belegung werden nicht ausgewertet.</p>
+<button>Suchen und filtern</button><button name="lizenzexport" value="1">Gefilterte Bestände als CSV exportieren</button>
+<a href="/?lizenzen=1">Filter zurücksetzen</a></form>
+<p>Der CSV-Export enthält Bestandsmetadaten und die neueste Laufzeit, aber keine Schlüssel, Zuordnungen oder Bemerkungen. Er ist keine Datensicherung.</p>
 <h3>Lizenzbestände</h3>
 <?php if ($licensePoolRows === []): ?><p>Keine Lizenzbestände gefunden.</p><?php else: ?>
 <div class="table-wrap"><table><thead><tr><th>Produkt</th><th>Modell</th><th>Plätze</th><th>Status</th>
@@ -1411,6 +1663,7 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <?php $poolStatusLabel = licensePoolStatusLabel($pool); ?>
 <?php $poolAssignments = $licenseAssignmentsByPool[(int) $pool['id']] ?? []; ?>
 <?php $poolUserAssignments = $licenseUserAssignmentsByPool[(int) $pool['id']] ?? []; ?>
+<?php $poolConcurrentUsage = $licenseConcurrentUsageByPool[(int) $pool['id']] ?? null; ?>
 <tr><td><?= h($pool['product_name'] . ($pool['publisher'] !== '' ? ' – ' . $pool['publisher'] : '')) ?></td>
 <td><?= h(licenseModelLabels()[$pool['license_model']] ?? $pool['license_model']) ?></td>
 <td><?= $pool['purchased_quantity'] === null ? 'Unbegrenzt' : h((string) $pool['purchased_quantity']) ?>
@@ -1422,6 +1675,12 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <br><?= count($poolUserAssignments) ?> zugeordnet,
 <?php $remaining = (int) $pool['purchased_quantity'] - count($poolUserAssignments); ?>
 <?= $remaining >= 0 ? $remaining . ' frei' : abs($remaining) . ' überzählig' ?>
+<?php elseif ($licenseConcurrentUsageAvailable && $pool['license_model'] === 'concurrent'): ?>
+<?php if ($poolConcurrentUsage === null): ?><br>Belegung unbekannt<?php else: ?>
+<br><?= (int) $poolConcurrentUsage['usage_count'] ?> manuell erfasst,
+<?php $remaining = (int) $pool['purchased_quantity'] - (int) $poolConcurrentUsage['usage_count']; ?>
+<?= $remaining >= 0 ? $remaining . ' frei' : abs($remaining) . ' überzählig' ?>
+<?php endif ?>
 <?php endif ?></td>
 <td><?= h($poolStatusLabel) ?></td>
 <td><?= h($pool['supplier']) ?></td>
@@ -1434,6 +1693,25 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <td><?= $pool['purchase_price'] === null ? '—' : h(number_format((float) $pool['purchase_price'], 2, ',', '.')) ?></td>
 <td><?= h($pool['contract_reference']) ?></td><td>
 <?php $poolPeriods = $licensePeriodsByPool[(int) $pool['id']] ?? []; ?>
+<?php if ($licenseConcurrentUsageAvailable && $pool['license_model'] === 'concurrent'): ?>
+<details><summary>Manuelle Concurrent-Belegung</summary>
+<p>Keine Live-Überwachung. <?= $poolConcurrentUsage === null ? 'Belegung nicht erfasst.' : 'Zuletzt erfasst: ' . h($poolConcurrentUsage['updated_at']) . ' (UTC).' ?></p>
+<?php if ($canManageLicenses && $pool['status'] === 'active'): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_concurrent_usage">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<label>Manuell erfasste Belegung <input type="number" name="usage_count" min="0" max="999999999" step="1" required
+value="<?= $poolConcurrentUsage === null ? '' : (int) $poolConcurrentUsage['usage_count'] ?>"></label>
+<button>Belegung speichern</button></form>
+<?php endif ?>
+<?php if ($canManageLicenses && $poolConcurrentUsage !== null): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="clear_license_concurrent_usage">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<label><input type="checkbox" name="confirm_clear" value="1" required> Entfernen bestätigen</label>
+<button>Belegung auf unbekannt setzen</button></form>
+<?php endif ?></details>
+<?php endif ?>
 <?php if ($poolPeriods !== []): ?><details><summary>Laufzeitverlauf (<?= count($poolPeriods) ?>)</summary>
 <ul><?php foreach ($poolPeriods as $period): ?><li><?= h($period['valid_from']) ?> – <?= h($period['expires_on'] ?? 'ohne Ablaufdatum') ?>
 (<?= h(['manual' => 'manuell', 'monthly' => 'monatlich', 'annual' => 'jährlich', 'other' => 'sonstiger'][$period['renewal_cycle']] ?? $period['renewal_cycle']) ?>)</li><?php endforeach ?></ul></details><?php endif ?>
