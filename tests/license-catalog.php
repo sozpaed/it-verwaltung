@@ -97,6 +97,18 @@ try {
     $readKey = readLicenseKey($database, $keyViewerId, $keyId, true);
     expectLicenseCatalogDatabase($readKey['pool_id'] === $poolId && $readKey['value'] === $plaintextKey,
         'Der berechtigte Schlüsselzugriff lieferte keinen passenden Klartext.');
+    expectLicenseCatalogDatabase(
+        searchLicenseKeysExact($database, $keyViewerId, $plaintextKey, true) === [$poolId],
+        'Die exakte Schlüsselsuche fand den zugehörigen Lizenzbestand nicht.'
+    );
+    expectLicenseCatalogDatabase(
+        searchLicenseKeysExact($database, $keyViewerId, substr($plaintextKey, 0, -1), true) === [],
+        'Die Schlüsselsuche akzeptierte einen Teiltreffer.'
+    );
+    expectLicenseCatalogDatabaseException(LicenseKeyAccessDeniedException::class, fn () =>
+        searchLicenseKeysExact($database, $keyViewerId, $plaintextKey, false));
+    expectLicenseCatalogDatabaseException(LicenseKeyAccessDeniedException::class, fn () =>
+        searchLicenseKeysExact($database, $managerId, $plaintextKey, true));
     expectLicenseCatalogDatabase(count(licenseKeyRecordsForPools($database, [$poolId])) === 1,
         'Die Schlüsselmetadaten wurden nicht zurückgelesen.');
     expectLicenseCatalogDatabaseException(LicenseKeyAccessDeniedException::class, fn () =>

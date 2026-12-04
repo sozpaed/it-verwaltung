@@ -19,8 +19,15 @@ function twoFactorAccount(PDO $database, int $userId, bool $lock = false): ?arra
     $licensePermissionFields = licensePermissionsAvailable($database)
         ? 'u.can_manage_licenses, u.can_view_license_keys'
         : '0 AS can_manage_licenses, 0 AS can_view_license_keys';
+    $ticketPermissionField = ticketPermissionsAvailable($database)
+        ? 'u.can_manage_tickets'
+        : '0 AS can_manage_tickets';
+    $documentationPermissionFields = documentationPermissionsAvailable($database)
+        ? 'u.can_manage_documentation, u.can_read_restricted_documents'
+        : '0 AS can_manage_documentation, 0 AS can_read_restricted_documents';
     $sql = 'SELECT u.id, u.username, u.password_hash, u.can_manage_users, u.can_manage_handover,
                    u.can_manage_inventory_settings, ' . $inventoryPermissionFields . ', ' . $licensePermissionFields . ',
+                   ' . $ticketPermissionField . ', ' . $documentationPermissionFields . ',
                    u.two_factor_profile, u.totp_secret, u.totp_last_counter, u.totp_enrollment_required,
                    u.auth_version, p.required AS profile_required
             FROM app_users u INNER JOIN two_factor_profiles p ON p.profile = u.two_factor_profile

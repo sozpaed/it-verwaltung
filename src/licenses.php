@@ -84,6 +84,169 @@ function licenseConcurrentUsageAvailable(PDO $database): bool
     )->fetchColumn() === 1;
 }
 
+function licenseImportIdsAvailable(PDO $database): bool
+{
+    $count = (int) $database->query(
+        "SELECT COUNT(*) FROM information_schema.columns
+         WHERE table_schema = DATABASE()
+           AND ((table_name = 'software_products' AND column_name = 'import_id')
+             OR (table_name = 'license_pools' AND column_name = 'import_id'))"
+    )->fetchColumn();
+    if ($count !== 0 && $count !== 2) {
+        throw new RuntimeException('Die Lizenz-Import-IDs sind nur teilweise eingerichtet.');
+    }
+    return $count === 2;
+}
+
+function licenseExpiryRemindersAvailable(PDO $database): bool
+{
+    $count = (int) $database->query(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = DATABASE()
+           AND table_name IN ('license_expiry_reminders', 'license_expiry_reminder_recipients')"
+    )->fetchColumn();
+    if ($count !== 0 && $count !== 2) {
+        throw new RuntimeException('Die Lizenzablaufhinweise sind nur teilweise eingerichtet.');
+    }
+    return $count === 2;
+}
+
+function licenseExpiryReminderRecipients(PDO $database): array
+{
+    if (!inventoryAccessPermissionsAvailable($database)) {
+        throw new RuntimeException('Inventar-Leserechte müssen vor Lizenzablaufhinweisen eingerichtet werden.');
+    }
+    return $database->query(
+        'SELECT id, username FROM app_users WHERE active = 1 AND can_read_inventory = 1 ORDER BY username, id'
+    )->fetchAll();
+}
+
+function licenseExpiryReminderSettings(PDO $database, array $poolIds): array
+{
+    if ($poolIds === [] || !licenseExpiryRemindersAvailable($database)) {
+        return [];
+    }
+    $placeholders = implode(', ', array_fill(0, count($poolIds), '?'));
+    $query = $database->prepare(
+        'SELECT reminder.license_pool_id, reminder.lead_days, recipient.user_id
+         FROM license_expiry_reminders reminder
+         LEFT JOIN license_expiry_reminder_recipients recipient
+           ON recipient.license_pool_id = reminder.license_pool_id
+         WHERE reminder.license_pool_id IN (' . $placeholders . ')
+         ORDER BY recipient.user_id'
+    );
+    $query->execute($poolIds);
+    $result = [];
+    foreach ($query->fetchAll() as $row) {
+        $poolId = (int) $row['license_pool_id'];
+        $result[$poolId] ??= ['lead_days' => (int) $row['lead_days'], 'recipients' => []];
+        if ($row['user_id'] !== null) {
+            $result[$poolId]['recipients'][] = (int) $row['user_id'];
+        }
+    }
+    return $result;
+}
+
+function licenseExpiryAlertsForUser(PDO $database, int $userId): array
+{
+    if ($userId <= 0 || !licenseExpiryRemindersAvailable($database)) {
+        return [];
+    }
+    $query = $database->prepare(
+        'SELECT pool.id AS pool_id, product.name AS product_name, product.publisher,
+                pool.license_model, period.valid_from, period.expires_on, reminder.lead_days
+         FROM license_expiry_reminder_recipients recipient
+         INNER JOIN app_users account ON account.id = recipient.user_id
+         INNER JOIN license_expiry_reminders reminder ON reminder.license_pool_id = recipient.license_pool_id
+         INNER JOIN license_pools pool ON pool.id = reminder.license_pool_id
+         INNER JOIN software_products product ON product.id = pool.product_id
+         INNER JOIN license_periods period ON period.id = (
+             SELECT latest.id FROM license_periods latest
+             WHERE latest.license_pool_id = pool.id
+             ORDER BY latest.valid_from DESC, latest.id DESC LIMIT 1
+         )
+         WHERE recipient.user_id = ? AND account.active = 1 AND account.can_read_inventory = 1
+           AND pool.status = \'active\' AND period.expires_on IS NOT NULL
+           AND period.valid_from <= ?
+         ORDER BY period.expires_on, product.name, pool.id'
+    );
+    $today = new DateTimeImmutable('today');
+    $query->execute([$userId, $today->format('Y-m-d')]);
+    return array_values(array_filter($query->fetchAll(), static function (array $alert) use ($today): bool {
+        $through = $today->modify('+' . (int) $alert['lead_days'] . ' days')->format('Y-m-d');
+        return $alert['expires_on'] <= $through;
+    }));
+}
+
+function saveLicenseExpiryReminder(PDO $database, int $actorId, int $poolId, mixed $leadDays, mixed $recipientIds): array
+{
+    if (!licenseExpiryRemindersAvailable($database) || !inventoryAccessPermissionsAvailable($database)) {
+        throw new RuntimeException('Die Lizenzablaufhinweise wurden noch nicht eingerichtet.');
+    }
+    requireLicenseManager($database, $actorId);
+    $days = filter_var($leadDays, FILTER_VALIDATE_INT, ['options' => ['min_range' => 0, 'max_range' => 9999]]);
+    if ($poolId <= 0 || $days === false || !is_array($recipientIds) || $recipientIds === []) {
+        throw new InvalidArgumentException('Bitte Vorlaufzeit und mindestens einen Empfänger angeben.');
+    }
+    $recipients = [];
+    foreach ($recipientIds as $recipientId) {
+        $id = filter_var($recipientId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($id === false || isset($recipients[$id])) {
+            throw new InvalidArgumentException('Ungültige oder doppelte Ablaufhinweis-Empfänger.');
+        }
+        $recipients[$id] = true;
+    }
+    $poolQuery = $database->prepare('SELECT id FROM license_pools WHERE id = ? AND status <> \'archived\' FOR UPDATE');
+    $poolQuery->execute([$poolId]);
+    if ($poolQuery->fetchColumn() === false) {
+        throw new InvalidArgumentException('Der Lizenzbestand wurde nicht gefunden oder ist archiviert.');
+    }
+    $validRecipients = $database->prepare(
+        'SELECT id FROM app_users WHERE active = 1 AND can_read_inventory = 1 AND id IN ('
+        . implode(', ', array_fill(0, count($recipients), '?')) . ') FOR SHARE'
+    );
+    $validRecipients->execute(array_keys($recipients));
+    if (count($validRecipients->fetchAll(PDO::FETCH_COLUMN)) !== count($recipients)) {
+        throw new InvalidArgumentException('Alle Empfänger müssen aktive Konten mit Inventar-Leserecht sein.');
+    }
+    $database->prepare(
+        'INSERT INTO license_expiry_reminders (license_pool_id, lead_days, updated_by, updated_at)
+         VALUES (?, ?, ?, UTC_TIMESTAMP(6))
+         ON DUPLICATE KEY UPDATE lead_days = VALUES(lead_days), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at)'
+    )->execute([$poolId, $days, $actorId]);
+    $database->prepare('DELETE FROM license_expiry_reminder_recipients WHERE license_pool_id = ?')->execute([$poolId]);
+    $insert = $database->prepare(
+        'INSERT INTO license_expiry_reminder_recipients (license_pool_id, user_id) VALUES (?, ?)'
+    );
+    foreach (array_keys($recipients) as $recipientId) {
+        $insert->execute([$poolId, $recipientId]);
+    }
+    return ['lead_days' => $days, 'recipient_count' => count($recipients)];
+}
+
+function clearLicenseExpiryReminder(PDO $database, int $actorId, int $poolId): void
+{
+    if (!licenseExpiryRemindersAvailable($database) || !inventoryAccessPermissionsAvailable($database)) {
+        throw new RuntimeException('Die Lizenzablaufhinweise wurden noch nicht eingerichtet.');
+    }
+    requireLicenseManager($database, $actorId);
+    if ($poolId <= 0) {
+        throw new InvalidArgumentException('Ungültiger Lizenzbestand.');
+    }
+    $exists = $database->prepare('SELECT id FROM license_pools WHERE id = ? FOR UPDATE');
+    $exists->execute([$poolId]);
+    if ($exists->fetchColumn() === false) {
+        throw new InvalidArgumentException('Der Lizenzbestand wurde nicht gefunden.');
+    }
+    $database->prepare('DELETE FROM license_expiry_reminder_recipients WHERE license_pool_id = ?')
+        ->execute([$poolId]);
+    $delete = $database->prepare('DELETE FROM license_expiry_reminders WHERE license_pool_id = ?');
+    $delete->execute([$poolId]);
+    if ($delete->rowCount() === 0) {
+        throw new InvalidArgumentException('Für diesen Lizenzbestand ist kein Ablaufhinweis eingerichtet.');
+    }
+}
+
 function licenseConcurrentUsage(PDO $database): array
 {
     $result = [];
@@ -535,6 +698,40 @@ function readLicenseKey(PDO $database, mixed $actorId, mixed $keyId, bool $twoFa
     ];
 }
 
+function searchLicenseKeysExact(PDO $database, mixed $actorId, mixed $plaintext, bool $twoFactorComplete): array
+{
+    requireLicenseKeyStorage($database);
+    requireLicenseKeyViewer($database, $actorId, $twoFactorComplete);
+    if (!is_string($plaintext) || $plaintext === '' || strlen($plaintext) > 4096
+        || str_contains($plaintext, "\0")) {
+        throw new InvalidArgumentException('Der Lizenzschlüssel ist leer oder ungültig.');
+    }
+
+    $keys = $database->query(
+        "SELECT license_keys.id, license_keys.license_pool_id, license_keys.key_version,
+                license_keys.encrypted_value
+         FROM license_keys
+         INNER JOIN license_pools ON license_pools.id = license_keys.license_pool_id
+         WHERE license_keys.status = 'active' AND license_pools.status <> 'archived'
+         ORDER BY license_keys.id"
+    );
+    $poolIds = [];
+    while ($record = $keys->fetch()) {
+        $candidate = decryptLicenseSecretWithConfiguration(
+            (string) $record['encrypted_value'],
+            (int) $record['id'],
+            (int) $record['key_version'],
+            (int) $record['license_pool_id']
+        );
+        $matches = hash_equals($candidate, $plaintext);
+        unset($candidate);
+        if ($matches) {
+            $poolIds[] = (int) $record['license_pool_id'];
+        }
+    }
+    return array_values(array_unique($poolIds));
+}
+
 function revokeLicenseKey(PDO $database, mixed $actorId, mixed $poolId, mixed $keyId): void
 {
     requireLicenseKeyStorage($database);
@@ -818,8 +1015,9 @@ function licensePeriods(PDO $database): array
 
 function licensePools(PDO $database, string $search = ''): array
 {
+    $importIdColumn = licenseImportIdsAvailable($database) ? 'pool.import_id' : 'NULL';
     $sql = 'SELECT pool.id, pool.product_id, product.name AS product_name, product.publisher,
-                   pool.license_model, pool.purchased_quantity, pool.supplier, pool.purchase_date,
+                   ' . $importIdColumn . ' AS import_id, pool.license_model, pool.purchased_quantity, pool.supplier, pool.purchase_date,
                    pool.purchase_price, pool.contract_reference, pool.notes, pool.status,
                    (SELECT period.valid_from FROM license_periods period
                     WHERE period.license_pool_id = pool.id
@@ -871,7 +1069,7 @@ function licenseMetadataCsv(array $pools): string
     }
     try {
         $columns = [
-            'id' => 'Bestands-ID', 'product_name' => 'Produkt', 'publisher' => 'Hersteller',
+            'import_id' => 'Import-ID', 'product_name' => 'Produkt', 'publisher' => 'Hersteller',
             'license_model' => 'Lizenzmodell', 'purchased_quantity' => 'Gekaufte Plätze',
             'status' => 'Status', 'supplier' => 'Lieferant', 'purchase_date' => 'Kaufdatum',
             'purchase_price' => 'Kaufpreis', 'contract_reference' => 'Vertragsreferenz',

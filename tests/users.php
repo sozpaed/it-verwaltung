@@ -25,6 +25,10 @@ function expectUserException(string $class, callable $action): void
 
 $db = database();
 $licensePermissionsAvailable = licensePermissionsAvailable($db);
+$ticketPermissionsAvailable = ticketPermissionsAvailable($db);
+$documentationPermissionsAvailable = documentationPermissionsAvailable($db);
+$documentationGroupsAvailable = documentationGroupsAvailable($db);
+$documentationAccessAvailable = documentationAccessAvailable($db);
 $name = 'test-' . bin2hex(random_bytes(12));
 $password = 'test-' . bin2hex(random_bytes(12));
 $db->beginTransaction();
@@ -62,6 +66,88 @@ try {
         'Administratoren erhielten automatisch Lizenzrechte.');
     expectUser(canManageLicenses(['can_manage_licenses' => 1]), 'Lizenzverwaltungsrecht wird nicht erkannt.');
     expectUser(canViewLicenseKeys(['can_view_license_keys' => 1]), 'Schlüsselanzeigerecht wird nicht erkannt.');
+    expectUser(!canManageTickets([]) && !canManageTickets(['can_manage_users' => 1]),
+        'Fehlende Ticketrechte wurden gewährt.');
+    expectUser(canManageTickets(['can_manage_tickets' => 1]), 'Ticketbearbeitungsrecht wird nicht erkannt.');
+    expectUser(!canManageDocumentation([]) && !canReadRestrictedDocuments(['can_manage_users' => 1]),
+        'Fehlende Dokumentationsrechte wurden gewährt.');
+    expectUser(!restrictedDocumentationAccessAllowed(['can_read_restricted_documents' => 1], true, false),
+        'Eingeschränkte Dokumente waren ohne 2FA zugänglich.');
+    expectUser(!restrictedDocumentationAccessAllowed(['can_read_restricted_documents' => 1], false, true),
+        'Eingeschränkte Dokumente waren ohne Zielgruppenmitgliedschaft zugänglich.');
+    expectUser(restrictedDocumentationAccessAllowed(['can_read_restricted_documents' => 1], true, true),
+        'Berechtigter Zugriff auf eingeschränkte Dokumente wurde abgewiesen.');
+    if ($documentationAccessAvailable) {
+        $documentationUserName = 'test-' . bin2hex(random_bytes(12));
+        createUser($db, $documentationUserName, $password, false, false);
+        $documentationUser = $db->prepare(
+            'SELECT id, can_manage_documentation, can_read_restricted_documents
+             FROM app_users WHERE username = ?'
+        );
+        $documentationUser->execute([$documentationUserName]);
+        $documentationUserRow = $documentationUser->fetch();
+        $documentationUserId = (int) $documentationUserRow['id'];
+        expectUser(!(bool) $documentationUserRow['can_manage_documentation']
+            && !(bool) $documentationUserRow['can_read_restricted_documents'],
+            'Neue Konten erhielten automatisch Dokumentationsrechte.');
+        expectUserException(RuntimeException::class, fn () =>
+            setDocumentationPermissions($db, $documentationUserId, $documentationUserId, true, true));
+        setDocumentationPermissions($db, $id, $documentationUserId, true, true);
+        $documentationUser->execute([$documentationUserName]);
+        $grantedDocumentation = $documentationUser->fetch();
+        expectUser((bool) $grantedDocumentation['can_manage_documentation']
+            && (bool) $grantedDocumentation['can_read_restricted_documents'],
+            'Dokumentationsrechte wurden nicht getrennt vergeben.');
+        setDocumentationPermissions($db, $id, $documentationUserId, false, false);
+        $documentationUser->execute([$documentationUserName]);
+        $revokedDocumentation = $documentationUser->fetch();
+        expectUser(!(bool) $revokedDocumentation['can_manage_documentation']
+            && !(bool) $revokedDocumentation['can_read_restricted_documents'],
+            'Dokumentationsrechte wurden nicht entzogen.');
+    } else {
+        expectUserException(RuntimeException::class, fn () =>
+            setDocumentationPermissions($db, $id, $id, true, false));
+        echo "Dokumentationsberechtigungstests übersprungen: Migration noch nicht ausgeführt.\n";
+    }
+    if ($documentationAccessAvailable) {
+        $groupUserName = 'test-' . bin2hex(random_bytes(12));
+        createUser($db, $groupUserName, $password, false, false);
+        $groupUsers = $db->prepare('SELECT id FROM app_users WHERE username = ?');
+        $groupUsers->execute([$groupUserName]);
+        $groupUserId = (int) $groupUsers->fetchColumn();
+        expectUser(!in_array($groupUserId, documentationGroupMembers($db, 'it'), true),
+            'Neue Konten erhielten automatisch eine IT-Dokumentationsmitgliedschaft.');
+        expectUserException(RuntimeException::class, fn () =>
+            setDocumentationGroupMembership($db, $groupUserId, $groupUserId, 'it', true));
+        setDocumentationGroupMembership($db, $id, $groupUserId, 'it', true);
+        expectUser(in_array($groupUserId, documentationGroupMembers($db, 'it'), true),
+            'Die IT-Dokumentationsmitgliedschaft wurde nicht vergeben.');
+        setDocumentationGroupMembership($db, $id, $groupUserId, 'it', false);
+        expectUser(!in_array($groupUserId, documentationGroupMembers($db, 'it'), true),
+            'Die IT-Dokumentationsmitgliedschaft wurde nicht entzogen.');
+    } else {
+        expectUserException(RuntimeException::class, fn () =>
+            setDocumentationGroupMembership($db, $id, $id, 'it', true));
+        echo "Dokumentationszielgruppentests übersprungen: Migration noch nicht ausgeführt.\n";
+    }
+    if ($ticketPermissionsAvailable) {
+        $ticketUserName = 'test-' . bin2hex(random_bytes(12));
+        createUser($db, $ticketUserName, $password, false, false);
+        $ticketUser = $db->prepare('SELECT id, can_manage_tickets FROM app_users WHERE username = ?');
+        $ticketUser->execute([$ticketUserName]);
+        $ticketUserRow = $ticketUser->fetch();
+        $ticketUserId = (int) $ticketUserRow['id'];
+        expectUser(!(bool) $ticketUserRow['can_manage_tickets'], 'Neue Konten erhielten automatisch Ticketrechte.');
+        expectUserException(RuntimeException::class, fn () => setTicketPermission($db, $ticketUserId, $id, true));
+        setTicketPermission($db, $id, $ticketUserId, true);
+        $ticketUser->execute([$ticketUserName]);
+        expectUser((bool) $ticketUser->fetch()['can_manage_tickets'], 'Ticketrecht wurde nicht vergeben.');
+        setTicketPermission($db, $id, $ticketUserId, false);
+        $ticketUser->execute([$ticketUserName]);
+        expectUser(!(bool) $ticketUser->fetch()['can_manage_tickets'], 'Ticketrecht wurde nicht entzogen.');
+    } else {
+        echo "Ticketberechtigungs-Datenbanktests übersprungen: Migration noch nicht ausgeführt.\n";
+    }
     expectUser(licenseKeyAccessAllowed(['can_view_license_keys' => 1], true),
         'Berechtigter Zugriff mit abgeschlossener 2FA wurde abgewiesen.');
     expectUser(!licenseKeyAccessAllowed(['can_view_license_keys' => 1], false),
@@ -128,10 +214,14 @@ try {
 
         $departingName = 'test-' . bin2hex(random_bytes(12));
         createUser($db, $departingName, $password, false, true, true, null, true, true,
-            $licensePermissionsAvailable, $licensePermissionsAvailable);
+            $licensePermissionsAvailable, $licensePermissionsAvailable, $ticketPermissionsAvailable,
+            $documentationAccessAvailable, $documentationAccessAvailable);
         $inventoryUsers->execute([$departingName]);
         $departing = $inventoryUsers->fetch();
         $departingId = (int) $departing['id'];
+        if ($documentationAccessAvailable) {
+            setDocumentationGroupMembership($db, $id, $departingId, 'it', true);
+        }
         expectUserException(InvalidArgumentException::class, fn() => deactivateUserAccount($db, $id, $id));
         expectUserException(RuntimeException::class, fn() =>
             deactivateUserAccount($db, (int) $reader['id'], $departingId));
@@ -139,9 +229,14 @@ try {
         $licenseColumns = $licensePermissionsAvailable
             ? ', can_manage_licenses, can_view_license_keys'
             : '';
+        $ticketColumns = $ticketPermissionsAvailable ? ', can_manage_tickets' : '';
+        $documentationColumns = $documentationPermissionsAvailable
+            ? ', can_manage_documentation, can_read_restricted_documents'
+            : '';
         $deactivated = $db->prepare(
             'SELECT active, can_manage_users, can_manage_handover, can_manage_inventory_settings,
-                    can_read_inventory, can_edit_inventory' . $licenseColumns . ', auth_version
+                    can_read_inventory, can_edit_inventory' . $licenseColumns . $ticketColumns
+                    . $documentationColumns . ', auth_version
              FROM app_users WHERE id = ?'
         );
         $deactivated->execute([$departingId]);
@@ -154,6 +249,19 @@ try {
         if ($licensePermissionsAvailable) {
             expectUser(!(bool) $departing['can_manage_licenses'] && !(bool) $departing['can_view_license_keys'],
                 'Kontodeaktivierung entzog die Lizenzrechte nicht.');
+        }
+        if ($ticketPermissionsAvailable) {
+            expectUser(!(bool) $departing['can_manage_tickets'],
+                'Kontodeaktivierung entzog das Ticketrecht nicht.');
+        }
+        if ($documentationPermissionsAvailable) {
+            expectUser(!(bool) $departing['can_manage_documentation']
+                && !(bool) $departing['can_read_restricted_documents'],
+                'Kontodeaktivierung entzog die Dokumentationsrechte nicht.');
+        }
+        if ($documentationGroupsAvailable) {
+            expectUser(!in_array($departingId, documentationGroupMembers($db, 'it'), true),
+                'Kontodeaktivierung entfernte die Dokumentationsmitgliedschaft nicht.');
         }
         expectUserException(InvalidArgumentException::class, fn() =>
             deactivateUserAccount($db, $id, $departingId));

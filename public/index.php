@@ -9,7 +9,6 @@ if (!is_file(dirname(__DIR__) . '/config.php')) {
     header('Location: /setup.php', true, 303);
     exit;
 }
-
 header('X-Content-Type-Options: nosniff');
 header('X-Frame-Options: DENY');
 header("Content-Security-Policy: default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
@@ -28,6 +27,8 @@ require_once dirname(__DIR__) . '/src/totp-key.php';
 require_once dirname(__DIR__) . '/src/audit.php';
 require_once dirname(__DIR__) . '/src/licenses.php';
 require_once dirname(__DIR__) . '/src/license-import.php';
+require_once dirname(__DIR__) . '/src/tickets.php';
+require_once dirname(__DIR__) . '/src/documentation.php';
 
 function h(string $value): string
 {
@@ -72,11 +73,19 @@ try {
     $db = database();
     $inventoryAccessPermissionsAvailable = inventoryAccessPermissionsAvailable($db);
     $licensePermissionsAvailable = licensePermissionsAvailable($db);
+    $ticketPermissionAvailable = ticketPermissionsAvailable($db);
+    $ticketModuleAvailable = ticketsAvailable($db);
+    $documentationPermissionAvailable = documentationPermissionsAvailable($db);
+    $documentationGroupsAvailable = documentationGroupsAvailable($db);
+    $documentationAccessAvailable = $documentationPermissionAvailable && $documentationGroupsAvailable;
+    $documentationModuleAvailable = documentationModuleAvailable($db);
     $licenseCatalogAvailable = licenseCatalogAvailable($db);
     $licenseKeyStorageAvailable = licenseKeyStorageAvailable($db);
     $licenseDeviceAssignmentsAvailable = licenseDeviceAssignmentsAvailable($db);
     $licenseUserAssignmentsAvailable = licenseUserAssignmentsAvailable($db);
     $licenseConcurrentUsageAvailable = licenseConcurrentUsageAvailable($db);
+    $licenseImportIdsAvailable = $licenseCatalogAvailable && licenseImportIdsAvailable($db);
+    $licenseExpiryRemindersAvailable = $licenseCatalogAvailable && licenseExpiryRemindersAvailable($db);
     $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
     $numberingLockAvailable = inventoryNumberingLockAvailable($db);
     $plannedDeviceColumnsAvailable = inventoryPlannedDeviceFieldsAvailable($db);
@@ -139,7 +148,13 @@ $canManageInventorySettings = $user !== null && canManageInventorySettings($user
 $canReadInventory = $inventoryAccessPermissionsAvailable && $user !== null && canReadInventory($user);
 $canEditInventory = $inventoryAccessPermissionsAvailable && $user !== null && canEditInventory($user);
 $canManageLicenses = $licensePermissionsAvailable && $user !== null && canManageLicenses($user);
+$canManageTickets = $ticketPermissionAvailable && $ticketModuleAvailable
+    && $user !== null && canManageTickets($user);
 $twoFactorComplete = ($_SESSION['two_factor_complete'] ?? false) === true;
+$documentationGroupMember = $documentationAccessAvailable && $user !== null
+    && documentationGroupMember($db, (int) $user['id'], 'it');
+$canReadDocumentation = $documentationModuleAvailable && $documentationGroupMember;
+$canManageDocumentation = $canReadDocumentation && (bool) ($user['can_manage_documentation'] ?? false);
 $canDisplayLicenseKeys = $user !== null && licenseKeyAccessAllowed($user, $twoFactorComplete);
 $error = '';
 $licenseAssignmentWarning = null;
@@ -270,6 +285,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'assign_license_user', 'unassign_license_user',
             'save_license_concurrent_usage', 'clear_license_concurrent_usage',
             'preview_license_import', 'confirm_license_import', 'cancel_license_import',
+            'save_license_expiry_reminder', 'clear_license_expiry_reminder',
         ], true)) {
             if (!$licensePermissionsAvailable) {
                 http_response_code(503);
@@ -309,6 +325,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 && !$canReadInventory) {
                 http_response_code(403);
                 exit('Für den Lizenzimport ist das Inventar-Leserecht erforderlich.');
+            }
+            if (in_array($action, ['save_license_expiry_reminder', 'clear_license_expiry_reminder'], true)) {
+                if (!$licenseExpiryRemindersAvailable) {
+                    http_response_code(503);
+                    exit('Lizenzablaufhinweise sind noch nicht eingerichtet.');
+                }
+                if (!$canReadInventory) {
+                    http_response_code(403);
+                    exit('Für Lizenzablaufhinweise ist das Inventar-Leserecht erforderlich.');
+                }
             }
             if (!$licenseCatalogAvailable) {
                 http_response_code(503);
@@ -410,6 +436,175 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['csrf'] = bin2hex(random_bytes(32));
             redirectTo('/?profil=1&passwort_geaendert=1');
         }
+        if ($action === 'save_ticket_category') {
+            if (!$ticketPermissionAvailable || !$ticketModuleAvailable) {
+                http_response_code(503);
+                exit('Das Ticketmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+            }
+            if (!$canManageTickets) {
+                http_response_code(403);
+                exit('Für interne Tickets ist das separate Ticketbearbeitungsrecht erforderlich.');
+            }
+            $created = auditTransaction(
+                $db,
+                fn () => saveTicketCategory($db, (int) $user['id'], $_POST),
+                fn (bool $isNew) => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $isNew ? 'ticket_category_created' : 'ticket_category_updated',
+                    [
+                        'category' => $_POST['category_key'] ?? '',
+                        'active' => isset($_POST['active']),
+                    ],
+                    null, 'ticket_category', (string) ($_POST['category_key'] ?? '')
+                )
+            );
+            redirectTo('/?tickets=1&kategorie=' . ($created ? 'erstellt' : 'gespeichert'));
+        }
+        if ($action === 'create_ticket') {
+            if (!$ticketPermissionAvailable || !$ticketModuleAvailable) {
+                http_response_code(503);
+                exit('Das Ticketmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+            }
+            if (!$canManageTickets) {
+                http_response_code(403);
+                exit('Für interne Tickets ist das separate Ticketbearbeitungsrecht erforderlich.');
+            }
+            $ticketId = auditTransaction(
+                $db,
+                fn () => createTicket($db, (int) $user['id'], $_POST),
+                fn (int $id) => auditAppendEvent(
+                    $db, (int) $user['id'], 'ticket_created',
+                    ['category' => $_POST['category'] ?? '', 'priority' => $_POST['priority'] ?? ''],
+                    $id, 'ticket', (string) $id
+                )
+            );
+            redirectTo('/?tickets=1&erstellt=' . $ticketId);
+        }
+        if ($action === 'update_ticket') {
+            if (!$ticketPermissionAvailable || !$ticketModuleAvailable) {
+                http_response_code(503);
+                exit('Das Ticketmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+            }
+            if (!$canManageTickets) {
+                http_response_code(403);
+                exit('Für interne Tickets ist das separate Ticketbearbeitungsrecht erforderlich.');
+            }
+            $result = auditTransaction(
+                $db,
+                fn () => updateTicket($db, (int) $user['id'], $_POST),
+                function (array $updated) use ($db, $user): void {
+                    auditAppendEvent($db, (int) $user['id'], 'ticket_updated',
+                        [
+                            'status_from' => $updated['previous_status'],
+                            'status_to' => $updated['status'],
+                            'assignee_changed' => $updated['assignee_changed'],
+                        ],
+                        $updated['id'], 'ticket', (string) $updated['id']);
+                    if ($updated['note_added']) {
+                        auditAppendEvent($db, (int) $user['id'], 'ticket_note_added',
+                            [], $updated['id'], 'ticket', (string) $updated['id']);
+                    }
+                }
+            );
+            redirectTo('/?tickets=1&ticket_edit=' . $result['id']
+                . '&aktualisiert=' . $result['id'] . '#ticket-details');
+        }
+        if (in_array($action, ['archive_documentation', 'unarchive_documentation'], true)) {
+            if (!$documentationModuleAvailable) {
+                http_response_code(503);
+                exit('Das Dokumentationsmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+            }
+            if (!$canManageDocumentation) {
+                http_response_code(403);
+                exit('Für diese Aktion sind Dokumentationsbearbeitungsrecht und IT-Gruppenmitgliedschaft erforderlich.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $archive = $action === 'archive_documentation';
+            $result = auditTransaction(
+                $db,
+                fn () => documentationSetArchived(
+                    $db, $documentId, (int) $user['id'], $twoFactorComplete, $archive
+                ),
+                fn (array $changed) => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $archive ? 'documentation_archived' : 'documentation_unarchived',
+                    [], $changed['id'], 'document', (string) $changed['id']
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $result['id']
+                . ($archive ? '&archiviert=1' : '&reaktiviert=1'));
+        }
+        if ($action === 'confirm_documentation_review') {
+            if (!$documentationModuleAvailable) {
+                http_response_code(503);
+                exit('Das Dokumentationsmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $result = auditTransaction(
+                $db,
+                fn () => documentationConfirmReview(
+                    $db, $documentId, (int) $user['id'], $twoFactorComplete, $_POST
+                ),
+                fn (array $confirmed) => auditAppendEvent(
+                    $db, (int) $user['id'], 'documentation_review_confirmed',
+                    ['review_date' => $confirmed['next_review_on'], 'version' => $confirmed['version_number']],
+                    $confirmed['id'], 'document', (string) $confirmed['id']
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $result['id'] . '&geprueft=1');
+        }
+        if (in_array($action, ['create_documentation', 'update_documentation', 'restore_documentation'], true)) {
+            if (!$documentationModuleAvailable) {
+                http_response_code(503);
+                exit('Das Dokumentationsmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+            }
+            if (!$canManageDocumentation) {
+                http_response_code(403);
+                exit('Für diese Aktion sind Dokumentationsbearbeitungsrecht und IT-Gruppenmitgliedschaft erforderlich.');
+            }
+            if ($action === 'create_documentation') {
+                $result = auditTransaction(
+                    $db,
+                    fn () => documentationCreate($db, (int) $user['id'], $twoFactorComplete, $_POST),
+                    fn (array $created) => auditAppendEvent(
+                        $db, (int) $user['id'], 'documentation_created',
+                        ['document_type' => $created['document_type'], 'restricted' => $created['is_restricted']],
+                        $created['id'], 'document', (string) $created['id']
+                    )
+                );
+                redirectTo('/?dokumentation=1&dokument=' . $result['id'] . '&erstellt=1');
+            }
+            if ($action === 'update_documentation') {
+                $documentId = settingId($_POST['document_id'] ?? null, true);
+                $result = auditTransaction(
+                    $db,
+                    fn () => documentationUpdate(
+                        $db, $documentId, (int) $user['id'], $twoFactorComplete, $_POST
+                    ),
+                    fn (array $updated) => auditAppendEvent(
+                        $db, (int) $user['id'], 'documentation_updated',
+                        ['document_type' => $updated['document_type'], 'restricted' => $updated['is_restricted'],
+                            'version' => $updated['version_number']],
+                        $updated['id'], 'document', (string) $updated['id']
+                    )
+                );
+                redirectTo('/?dokumentation=1&dokument=' . $result['id'] . '&gespeichert=1');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $versionNumber = settingId($_POST['version_number'] ?? null, true);
+            $result = auditTransaction(
+                $db,
+                fn () => documentationRestoreVersion(
+                    $db, $documentId, $versionNumber, (int) $user['id'], $twoFactorComplete
+                ),
+                fn (array $restored) => auditAppendEvent(
+                    $db, (int) $user['id'], 'documentation_version_restored',
+                    ['restored_version' => $restored['restored_version'], 'version' => $restored['version_number']],
+                    $restored['id'], 'document', (string) $restored['id']
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $result['id'] . '&wiederhergestellt=1');
+        }
         if ($action === 'create_user') {
             if (!$user['can_manage_users']) {
                 http_response_code(403);
@@ -426,7 +621,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             foreach ([
                 'can_manage_users', 'can_manage_inventory_settings', 'can_read_inventory', 'can_edit_inventory',
-                'can_manage_licenses', 'can_view_license_keys',
+                'can_manage_licenses', 'can_view_license_keys', 'can_manage_tickets',
+                'can_manage_documentation', 'can_read_restricted_documents',
             ] as $permission) {
                 if (isset($_POST[$permission]) && $_POST[$permission] !== '1') {
                     throw new InvalidArgumentException('Ungültige Berechtigung.');
@@ -442,6 +638,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 http_response_code(503);
                 exit('Lizenzberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
             }
+            if (isset($_POST['can_manage_tickets']) && !$ticketPermissionAvailable) {
+                http_response_code(503);
+                exit('Ticketberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if ((isset($_POST['can_manage_documentation']) || isset($_POST['can_read_restricted_documents']))
+                && !$documentationAccessAvailable) {
+                http_response_code(503);
+                exit('Dokumentationsberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
             $newAccountId = auditTransaction($db, fn () => createUser(
                 $db, $_POST['new_username'] ?? null, $password,
                 isset($_POST['can_manage_users']), false,
@@ -450,7 +655,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 isset($_POST['can_read_inventory']),
                 isset($_POST['can_edit_inventory']),
                 isset($_POST['can_manage_licenses']),
-                isset($_POST['can_view_license_keys'])
+                isset($_POST['can_view_license_keys']),
+                isset($_POST['can_manage_tickets']),
+                isset($_POST['can_manage_documentation']),
+                isset($_POST['can_read_restricted_documents'])
             ), fn (int $id) => auditAppendEvent($db, (int) $user['id'], 'user_created', [
                 'profile' => is_string($_POST['two_factor_profile'] ?? null) ? $_POST['two_factor_profile'] : 'it_team',
                 'administrator' => isset($_POST['can_manage_users']),
@@ -461,6 +669,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 'module_rights' => array_values(array_filter([
                     isset($_POST['can_manage_licenses']) ? 'license_management' : null,
                     isset($_POST['can_view_license_keys']) ? 'license_key_display' : null,
+                    isset($_POST['can_manage_tickets']) ? 'ticket_management' : null,
+                    isset($_POST['can_manage_documentation']) ? 'documentation_management' : null,
+                    isset($_POST['can_read_restricted_documents']) ? 'restricted_document_read' : null,
                 ])),
             ], $id, 'user', (string) $id));
             redirectTo('/?konten=1&erstellt=1');
@@ -523,6 +734,78 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ['permission' => 'inventory_settings', 'allowed' => $allowed], $accountId, 'user', (string) $accountId));
             redirectTo('/?konten=1');
         }
+        if ($action === 'set_ticket_permission') {
+            if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+                http_response_code(403);
+                exit('Diese Aktion ist Administratoren mit abgeschlossener Zwei-Faktor-Anmeldung vorbehalten.');
+            }
+            if (!$ticketPermissionAvailable) {
+                http_response_code(503);
+                exit('Ticketberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (isset($_POST['can_manage_tickets']) && $_POST['can_manage_tickets'] !== '1') {
+                throw new InvalidArgumentException('Ungültige Berechtigung.');
+            }
+            $accountId = settingId($_POST['account_id'] ?? null, true);
+            $allowed = isset($_POST['can_manage_tickets']);
+            auditTransaction(
+                $db,
+                fn () => setTicketPermission($db, (int) $user['id'], $accountId, $allowed),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
+                    ['permission' => 'ticket_management', 'allowed' => $allowed],
+                    $accountId, 'user', (string) $accountId)
+            );
+            redirectTo('/?konten=1');
+        }
+        if ($action === 'set_documentation_permissions') {
+            if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+                http_response_code(403);
+                exit('Diese Aktion ist Administratoren mit abgeschlossener Zwei-Faktor-Anmeldung vorbehalten.');
+            }
+            if (!$documentationAccessAvailable) {
+                http_response_code(503);
+                exit('Dokumentationsberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            foreach (['can_manage_documentation', 'can_read_restricted_documents'] as $permission) {
+                if (isset($_POST[$permission]) && $_POST[$permission] !== '1') {
+                    throw new InvalidArgumentException('Ungültige Berechtigung.');
+                }
+            }
+            $accountId = settingId($_POST['account_id'] ?? null, true);
+            $canManage = isset($_POST['can_manage_documentation']);
+            $canReadRestricted = isset($_POST['can_read_restricted_documents']);
+            auditTransaction(
+                $db,
+                fn () => setDocumentationPermissions($db, (int) $user['id'], $accountId, $canManage, $canReadRestricted),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
+                    ['permission' => 'documentation_module', 'manage' => $canManage, 'restricted_read' => $canReadRestricted],
+                    $accountId, 'user', (string) $accountId)
+            );
+            redirectTo('/?konten=1');
+        }
+        if ($action === 'set_documentation_group_membership') {
+            if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
+                http_response_code(403);
+                exit('Diese Aktion ist Administratoren mit abgeschlossener Zwei-Faktor-Anmeldung vorbehalten.');
+            }
+            if (!$documentationAccessAvailable) {
+                http_response_code(503);
+                exit('Dokumentationszielgruppen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (isset($_POST['member']) && $_POST['member'] !== '1') {
+                throw new InvalidArgumentException('Ungültige Gruppenmitgliedschaft.');
+            }
+            $accountId = settingId($_POST['account_id'] ?? null, true);
+            $member = isset($_POST['member']);
+            auditTransaction(
+                $db,
+                fn () => setDocumentationGroupMembership($db, (int) $user['id'], $accountId, 'it', $member),
+                fn () => auditAppendEvent($db, (int) $user['id'], 'permission_changed',
+                    ['permission' => 'documentation_group_it', 'allowed' => $member],
+                    $accountId, 'user', (string) $accountId)
+            );
+            redirectTo('/?konten=1');
+        }
         if ($action === 'set_license_permissions') {
             if (!$user['can_manage_users'] || ($_SESSION['two_factor_complete'] ?? false) !== true) {
                 http_response_code(403);
@@ -563,6 +846,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             redirectTo('/?lizenzen=1&gespeichert=1');
         }
         if ($action === 'preview_license_import') {
+            if (!$licenseImportIdsAvailable) {
+                http_response_code(503);
+                exit('Stabile Lizenz-Import-IDs sind noch nicht eingerichtet.');
+            }
             unset($_SESSION['license_import_preview']);
             $files = [];
             foreach (['products_csv', 'pools_csv'] as $name) {
@@ -591,6 +878,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             redirectTo('/?lizenzen=1&importvorschau=1');
         }
         if ($action === 'confirm_license_import') {
+            if (!$licenseImportIdsAvailable) {
+                http_response_code(503);
+                exit('Stabile Lizenz-Import-IDs sind noch nicht eingerichtet.');
+            }
             $preview = $_SESSION['license_import_preview'] ?? null;
             if (!is_array($preview) || ($preview['actor'] ?? null) !== (int) $user['id']
                 || !is_int($preview['created'] ?? null) || time() - $preview['created'] > 1800
@@ -607,6 +898,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($action === 'cancel_license_import') {
             unset($_SESSION['license_import_preview']);
             redirectTo('/?lizenzen=1');
+        }
+        if ($action === 'save_license_expiry_reminder') {
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => saveLicenseExpiryReminder(
+                    $db, (int) $user['id'], $poolId, $_POST['lead_days'] ?? null, $_POST['recipient_ids'] ?? null
+                ),
+                fn (array $saved) => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_expiry_reminder_saved',
+                    ['lead_days' => $saved['lead_days'], 'recipient_count' => $saved['recipient_count']],
+                    null, 'license_pool', (string) $poolId
+                )
+            );
+            redirectTo('/?lizenzen=1&hinweis_gespeichert=1');
+        }
+        if ($action === 'clear_license_expiry_reminder') {
+            if (($_POST['confirm_clear_reminder'] ?? null) !== '1') {
+                throw new InvalidArgumentException('Bitte das Entfernen des Ablaufhinweises bestätigen.');
+            }
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            auditTransaction(
+                $db,
+                fn () => clearLicenseExpiryReminder($db, (int) $user['id'], $poolId),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'], 'license_expiry_reminder_cleared',
+                    [], null, 'license_pool', (string) $poolId
+                )
+            );
+            redirectTo('/?lizenzen=1&hinweis_entfernt=1');
         }
         if ($action === 'save_license_pool') {
             $poolId = settingId($_POST['pool_id'] ?? null);
@@ -823,6 +1144,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             echo $plaintext;
             exit;
         }
+        if ($action === 'search_license_key') {
+            if (!$licenseCatalogAvailable || !$licenseKeyStorageAvailable) {
+                http_response_code(503);
+                exit('Die Lizenzschlüsseltabelle ist noch nicht eingerichtet.');
+            }
+            if (!$inventoryAccessPermissionsAvailable) {
+                http_response_code(503);
+                exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
+            }
+            if (!$canReadInventory) {
+                http_response_code(403);
+                exit('Für die Lizenzschlüsselsuche ist das Inventar-Leserecht erforderlich.');
+            }
+            if (!$canDisplayLicenseKeys) {
+                http_response_code(403);
+                exit('Die exakte Schlüsselsuche erfordert das separate Schlüsselrecht und eine abgeschlossene 2FA.');
+            }
+            $poolIds = searchLicenseKeysExact(
+                $db,
+                (int) $user['id'],
+                $_POST['license_key'] ?? null,
+                $twoFactorComplete
+            );
+            $_SESSION['license_key_search_result'] = [
+                'actor_id' => (int) $user['id'],
+                'pool_ids' => $poolIds,
+                'created_at' => time(),
+            ];
+            redirectTo('/?lizenzen=1&schluesselsuche=1');
+        }
         if ($action === 'complete_inventory_label') {
             if (!inventoryPositionExpansionAvailable($db)) {
                 http_response_code(503);
@@ -966,34 +1317,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = $exception->getMessage();
         http_response_code(400);
     } catch (PDOException $exception) {
-        $licenseAction = str_starts_with($action, 'save_license_') || str_starts_with($action, 'append_license_')
+        $licenseAction = in_array($action, ['save_license_expiry_reminder', 'clear_license_expiry_reminder'], true)
+            || str_starts_with($action, 'save_license_') || str_starts_with($action, 'append_license_')
             || str_starts_with($action, 'archive_license_') || str_ends_with($action, '_license_key')
             || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user')
-            || str_ends_with($action, '_license_import');
+            || str_ends_with($action, '_license_import') || str_ends_with($action, '_license_reminder');
         error_log(($licenseAction ? 'Lizenzverwaltung: ' : '')
             . $exception->getMessage());
-        $error = $exception->getCode() === '23000'
-            ? ($action === 'save_inventory_room'
-                ? 'Raumname oder Raumkürzel ist bereits vergeben.'
-                : (in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)
-                ? 'Die Inventareinstellung ist bereits vorhanden oder wird noch verwendet.'
-                : ($action === 'confirm_license_import'
-                ? 'Der Lizenzimport verletzt eine Datenbankregel; es wurde nichts übernommen.'
-                : ($action === 'save_license_product'
-                ? 'Dieses Softwareprodukt mit diesem Herausgeber ist bereits vorhanden.'
-                : (in_array($action, ['save_license_pool', 'append_license_period', 'archive_license_pool'], true)
-                ? 'Der Lizenzbestand oder die Laufzeit ist bereits vorhanden oder verletzt eine Datenbankregel.'
-                : ($action === 'create_user' ? 'Das Benutzerkonto konnte nicht angelegt werden; der Benutzername ist möglicherweise bereits vergeben.'
-                    : 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.'))))))
-            : 'Datenbankfehler. Bitte das Serverprotokoll prüfen.';
+        if ($exception->getCode() === '23000') {
+            $error = match (true) {
+                $action === 'save_inventory_room' => 'Raumname oder Raumkürzel ist bereits vergeben.',
+                in_array($action, ['save_inventory_setting', 'delete_inventory_setting'], true)
+                    => 'Die Inventareinstellung ist bereits vorhanden oder wird noch verwendet.',
+                $action === 'confirm_license_import'
+                    => 'Der Lizenzimport verletzt eine Datenbankregel; es wurde nichts übernommen.',
+                in_array($action, ['save_license_expiry_reminder', 'clear_license_expiry_reminder'], true)
+                    => 'Der Ablaufhinweis verletzt eine Datenbankregel.',
+                $action === 'save_license_product' => 'Dieses Softwareprodukt mit diesem Herausgeber ist bereits vorhanden.',
+                in_array($action, ['save_license_pool', 'append_license_period', 'archive_license_pool'], true)
+                    => 'Der Lizenzbestand oder die Laufzeit ist bereits vorhanden oder verletzt eine Datenbankregel.',
+                $action === 'create_user'
+                    => 'Das Benutzerkonto konnte nicht angelegt werden; der Benutzername ist möglicherweise bereits vergeben.',
+                default => 'Speichern nicht möglich. Bitte insbesondere die Inventarnummer prüfen.',
+            };
+        } else {
+            $error = 'Datenbankfehler. Bitte das Serverprotokoll prüfen.';
+        }
         http_response_code(400);
     } catch (RuntimeException $exception) {
-        $licenseAction = str_starts_with($action, 'save_license_')
+        $licenseAction = in_array($action, ['save_license_expiry_reminder', 'clear_license_expiry_reminder'], true)
+            || str_starts_with($action, 'save_license_')
             || str_starts_with($action, 'append_license_')
             || str_starts_with($action, 'archive_license_')
             || str_ends_with($action, '_license_key')
             || str_ends_with($action, '_license_device') || str_ends_with($action, '_license_user')
-            || str_ends_with($action, '_license_import');
+            || str_ends_with($action, '_license_import') || str_ends_with($action, '_license_reminder');
         $licenseKeyAction = str_ends_with($action, '_license_key');
         error_log(($licenseAction ? 'Lizenzverwaltung: ' : '2FA- oder Kontofehler: ')
             . $exception->getMessage());
@@ -1199,7 +1557,51 @@ $showInventory = isset($_GET['geraete']) && $id === null
 $showLicenses = $licenseReadRequested && $id === null && !isset($_GET['neu'])
     && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
     && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
-    && $settingKind === null;
+    && !isset($_GET['tickets']) && !isset($_GET['dokumentation']) && $settingKind === null;
+$showTickets = isset($_GET['tickets']) && $id === null && !isset($_GET['neu'])
+    && !isset($_GET['geraete']) && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
+    && !isset($_GET['lizenzen']) && !isset($_GET['dokumentation']) && $settingKind === null;
+$showDocumentation = isset($_GET['dokumentation']) && $id === null && !isset($_GET['neu'])
+    && !isset($_GET['geraete']) && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
+    && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
+    && !isset($_GET['lizenzen']) && !isset($_GET['tickets']) && $settingKind === null;
+if (isset($_GET['tickets'])) {
+    if ($user === null) {
+        http_response_code(403);
+        exit('Anmeldung erforderlich.');
+    }
+    if (!$ticketPermissionAvailable || !$ticketModuleAvailable) {
+        http_response_code(503);
+        exit('Das Ticketmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+    }
+    if (!$canManageTickets) {
+        http_response_code(403);
+        exit('Für interne Tickets ist das separate Ticketbearbeitungsrecht erforderlich.');
+    }
+    if (!$showTickets) {
+        http_response_code(400);
+        exit('Ungültige Ticketansicht.');
+    }
+}
+if (isset($_GET['dokumentation'])) {
+    if ($user === null) {
+        http_response_code(403);
+        exit('Anmeldung erforderlich.');
+    }
+    if (!$documentationModuleAvailable) {
+        http_response_code(503);
+        exit('Das Dokumentationsmodul ist noch nicht eingerichtet. Bitte zuerst die vorgesehene Migration ausführen.');
+    }
+    if (!$showDocumentation) {
+        http_response_code(400);
+        exit('Ungültige Dokumentationsansicht.');
+    }
+    if (!$canReadDocumentation) {
+        http_response_code(403);
+        exit('Für die IT-Dokumentation ist eine IT-Gruppenmitgliedschaft erforderlich.');
+    }
+}
 if (isset($_GET['lizenzexport'])) {
     if ($user === null) {
         http_response_code(403);
@@ -1213,11 +1615,16 @@ if (isset($_GET['lizenzexport'])) {
         http_response_code(503);
         exit('Der Lizenzkatalog ist noch nicht eingerichtet.');
     }
+    if (!$twoFactorComplete) {
+        http_response_code(403);
+        exit('Für den Lizenzexport ist eine abgeschlossene 2FA erforderlich.');
+    }
 }
 $showDashboard = $id === null && !isset($_GET['geraete']) && !isset($_GET['neu'])
     && !isset($_GET['profil']) && !isset($_GET['konten']) && !isset($_GET['protokoll'])
     && !isset($_GET['inventareinstellungen']) && !isset($_GET['raeume']) && !isset($_GET['etiketten'])
-    && !isset($_GET['lizenzen']) && $settingKind === null;
+    && !isset($_GET['lizenzen']) && !isset($_GET['tickets']) && !isset($_GET['dokumentation'])
+    && $settingKind === null;
 $labelRows = [];
 $labelsAvailable = false;
 $licenseSearch = '';
@@ -1238,7 +1645,202 @@ $licenseAssignmentDevices = [];
 $deviceLicenseRows = [];
 $licenseImportPreview = null;
 $licenseImportNonce = '';
+$licenseExpiryReminderSettingsByPool = [];
+$licenseExpiryRecipientRows = [];
+$licenseExpiryAlertRows = [];
+$licenseKeySearchPoolIds = null;
+$ticketRows = [];
+$ticketDeviceRows = [];
+$ticketAssigneeRows = [];
+$ticketCategoryRows = [];
+$ticketMessagesByTicket = [];
+$ticketTotal = 0;
+$ticketPageCount = 1;
+$ticketFilterValues = [];
+$ticketEditId = null;
+$ticketDetails = null;
+$documentationRows = [];
+$documentationFilters = ['search' => '', 'document_type' => '', 'review' => '', 'status' => 'active'];
+$documentationFilterError = null;
+$documentationResponsibleRows = [];
+$documentationReviewReminderRows = [];
+$documentationDocument = null;
+$documentationSelectedVersion = null;
+$documentationVersions = [];
+$documentationEditMode = false;
+if ($showLicenses && $user !== null && array_key_exists('license_key_search_result', $_SESSION)) {
+    $searchResult = $_SESSION['license_key_search_result'];
+    unset($_SESSION['license_key_search_result']);
+    if (is_array($searchResult)
+        && ($searchResult['actor_id'] ?? null) === (int) $user['id']
+        && is_int($searchResult['created_at'] ?? null)
+        && $searchResult['created_at'] <= time()
+        && time() - $searchResult['created_at'] <= 300
+        && is_array($searchResult['pool_ids'] ?? null)
+        && array_reduce($searchResult['pool_ids'], static fn (bool $valid, mixed $poolId): bool =>
+            $valid && is_int($poolId) && $poolId > 0, true)) {
+        $licenseKeySearchPoolIds = array_values(array_unique($searchResult['pool_ids']));
+    }
+}
 if ($user !== null) {
+    if ($showDashboard && $documentationModuleAvailable) {
+        try {
+            $documentationReviewReminderRows = documentationReviewReminders(
+                $db, (int) $user['id'], $twoFactorComplete
+            );
+            foreach ($documentationReviewReminderRows as $reminder) {
+                if ($reminder['is_restricted']) {
+                    auditAppendEvent(
+                        $db, (int) $user['id'], 'documentation_read',
+                        ['source' => 'dashboard_review_reminder'],
+                        (int) $reminder['id'], 'document', (string) $reminder['id']
+                    );
+                }
+            }
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Dokumentationsprüfungen konnten nicht geladen werden: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Dokumentationsprüfungen sind nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
+        }
+    }
+    if ($showDocumentation) {
+        try {
+            try {
+                $documentationFilters = documentationFilterValues($_GET);
+            } catch (InvalidArgumentException $exception) {
+                $documentationFilterError = $exception->getMessage();
+                http_response_code(400);
+            }
+            if ($documentationFilterError === null) {
+                $documentationRows = documentationRows(
+                    $db,
+                    (int) $user['id'],
+                    $twoFactorComplete,
+                    $documentationFilters
+                );
+            }
+            if ($canManageDocumentation) {
+                $documentationResponsibleRows = documentationResponsibleRows($db);
+            }
+            if (isset($_GET['dokument'], $_GET['bearbeiten'])) {
+                throw new InvalidArgumentException('Ungültige Dokumentauswahl.');
+            }
+            $selectedDocumentId = null;
+            if (isset($_GET['dokument'])) {
+                $selectedDocumentId = settingId($_GET['dokument'], true);
+            } elseif (isset($_GET['bearbeiten'])) {
+                if (!$canManageDocumentation) {
+                    http_response_code(403);
+                    exit('Für die Bearbeitung ist das Dokumentationsrecht erforderlich.');
+                }
+                $selectedDocumentId = settingId($_GET['bearbeiten'], true);
+                $documentationEditMode = true;
+            }
+            if ($selectedDocumentId !== null) {
+                $documentationDocument = documentationGet(
+                    $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                );
+                if ($documentationEditMode && $documentationDocument['archived_at'] !== null) {
+                    throw new InvalidArgumentException('Archivierte Dokumente können erst nach Wiederherstellung bearbeitet werden.');
+                }
+                if ($documentationDocument['is_restricted']) {
+                    auditAppendEvent(
+                        $db, (int) $user['id'], 'documentation_read',
+                        ['source' => 'document_detail'],
+                        $selectedDocumentId, 'document', (string) $selectedDocumentId
+                    );
+                }
+                $documentationVersions = documentationVersions(
+                    $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                );
+                if (isset($_GET['version'])) {
+                    if ($documentationEditMode) {
+                        throw new InvalidArgumentException('Ungültige Dokumentfassung.');
+                    }
+                    $documentationSelectedVersion = documentationGetVersion(
+                        $db,
+                        $selectedDocumentId,
+                        settingId($_GET['version'], true),
+                        (int) $user['id'],
+                        $twoFactorComplete
+                    );
+                    if ($documentationSelectedVersion['is_restricted']) {
+                        auditAppendEvent(
+                            $db, (int) $user['id'], 'documentation_version_read',
+                            ['version' => $documentationSelectedVersion['version_number']],
+                            $selectedDocumentId, 'document', (string) $selectedDocumentId
+                        );
+                    }
+                }
+            } elseif (isset($_GET['version'])) {
+                throw new InvalidArgumentException('Ungültige Dokumentfassung.');
+            } else {
+                foreach ($documentationRows as $listedDocument) {
+                    if ($listedDocument['is_restricted']) {
+                        auditAppendEvent(
+                            $db, (int) $user['id'], 'documentation_read',
+                            ['source' => 'document_list'],
+                            (int) $listedDocument['id'], 'document', (string) $listedDocument['id']
+                        );
+                    }
+                }
+            }
+        } catch (InvalidArgumentException $exception) {
+            http_response_code(404);
+            exit('Dokument nicht gefunden.');
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('IT-Dokumentation konnte nicht geladen werden: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Die IT-Dokumentation ist nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
+        }
+    }
+    if ($showTickets) {
+        try {
+            $ticketDeviceRows = ticketItems($db);
+            $ticketAssigneeRows = ticketAssignees($db);
+            $ticketCategoryRows = ticketCategories($db, true);
+            $ticketFilterValues = ticketFilterValues(
+                $_GET,
+                array_keys($ticketCategoryRows),
+                array_column($ticketAssigneeRows, 'id')
+            );
+            $ticketTotal = ticketCount($db, $ticketFilterValues);
+            $ticketPageCount = max(1, (int) ceil($ticketTotal / TICKET_PAGE_SIZE));
+            $ticketFilterValues['page'] = min($ticketFilterValues['page'], $ticketPageCount);
+            $ticketRows = ticketRows($db, $ticketFilterValues);
+            if (isset($_GET['ticket_edit'])) {
+                $ticketEditId = settingId($_GET['ticket_edit'], true);
+                foreach ($ticketRows as $ticketRow) {
+                    if ((int) $ticketRow['id'] === $ticketEditId) {
+                        $ticketDetails = $ticketRow;
+                        break;
+                    }
+                }
+                if ($ticketDetails === null) {
+                    http_response_code(404);
+                    exit('Das Ticket ist in der aktuellen Übersicht nicht vorhanden.');
+                }
+            }
+            $ticketIds = array_map(static fn (array $ticket): int => (int) $ticket['id'], $ticketRows);
+            $ticketMessagesByTicket = ticketMessagesForTickets($db, $ticketIds);
+        } catch (InvalidArgumentException $exception) {
+            http_response_code(400);
+            exit('Ungültiger Suchbegriff oder Ticketfilter.');
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Interne Tickets konnten nicht geladen werden: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Interne Tickets sind nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
+        }
+    }
+    if ($showDashboard && $licenseCatalogAvailable && $licenseExpiryRemindersAvailable) {
+        try {
+            $licenseExpiryAlertRows = licenseExpiryAlertsForUser($db, (int) $user['id']);
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Lizenzablaufhinweise: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Lizenzablaufhinweise sind nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
+        }
+    }
     if ($device && $licenseCatalogAvailable && $licenseDeviceAssignmentsAvailable) {
         try {
             $deviceLicenseRows = deviceLicenseAssignments($db, (int) $device['id']);
@@ -1332,12 +1934,19 @@ if ($user !== null) {
             );
             if (isset($_GET['lizenzexport'])) {
                 $csv = licenseMetadataCsv($licensePoolRows);
+                auditAppendEvent($db, (int) $user['id'], 'license_metadata_exported');
                 header('Content-Type: text/csv; charset=UTF-8');
                 header('Content-Disposition: attachment; filename="lizenzbestaende.csv"');
                 echo $csv;
                 exit;
             }
             $poolIds = array_map(static fn (array $pool): int => (int) $pool['id'], $licensePoolRows);
+            if ($licenseExpiryRemindersAvailable) {
+                $licenseExpiryReminderSettingsByPool = licenseExpiryReminderSettings($db, $poolIds);
+                if ($canManageLicenses) {
+                    $licenseExpiryRecipientRows = licenseExpiryReminderRecipients($db);
+                }
+            }
             foreach (licensePeriods($db) as $period) {
                 $licensePeriodsByPool[(int) $period['license_pool_id']][] = $period;
             }
@@ -1425,9 +2034,18 @@ if ($user !== null) {
         $licensePermissionFields = $licensePermissionsAvailable
             ? 'can_manage_licenses, can_view_license_keys'
             : '0 AS can_manage_licenses, 0 AS can_view_license_keys';
+        $ticketPermissionField = $ticketPermissionAvailable
+            ? 'can_manage_tickets'
+            : '0 AS can_manage_tickets';
+        $documentationPermissionFields = $documentationAccessAvailable
+            ? 'can_manage_documentation, can_read_restricted_documents'
+            : '0 AS can_manage_documentation, 0 AS can_read_restricted_documents';
+        $documentationGroupMemberIds = $documentationAccessAvailable
+            ? documentationGroupMembers($db, 'it')
+            : [];
         $accounts = $db->query(
             'SELECT id, username, can_manage_users, can_manage_inventory_settings, ' . $inventoryPermissionFields . ',
-                    ' . $licensePermissionFields . ',
+                    ' . $licensePermissionFields . ', ' . $ticketPermissionField . ', ' . $documentationPermissionFields . ',
                     active, two_factor_profile, totp_secret IS NOT NULL AS has_two_factor
              FROM app_users ORDER BY username'
         )->fetchAll();
@@ -1499,6 +2117,8 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <a class="button" href="/?geraete=1">Geräteübersicht</a>
 <a class="button" href="/?lizenzen=1">Lizenzübersicht</a>
 <?php endif ?>
+<?php if ($canManageTickets): ?><a class="button" href="/?tickets=1">Interne Tickets</a><?php endif ?>
+<?php if ($canReadDocumentation): ?><a class="button" href="/?dokumentation=1">IT-Dokumentation</a><?php endif ?>
 <?php if ($canEditInventory): ?>
 <a class="button" href="/?neu=1">Gerät anlegen</a>
 <?php endif ?>
@@ -1508,6 +2128,28 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <?php if ($showDashboard): ?>
 <h2>Dashboard</h2>
 <p>Wähle einen Bereich aus.</p>
+<?php if ($licenseExpiryAlertRows !== []): ?>
+<section class="error" role="status"><h3>Lizenzablaufhinweise</h3>
+<ul><?php foreach ($licenseExpiryAlertRows as $alert): ?>
+<?php $expiry = $alert['expires_on'] < (new DateTimeImmutable('today'))->format('Y-m-d')
+    ? 'Abgelaufen am ' . $alert['expires_on']
+    : ($alert['expires_on'] === (new DateTimeImmutable('today'))->format('Y-m-d')
+        ? 'Läuft heute ab' : 'Läuft am ' . $alert['expires_on'] . ' ab'); ?>
+<li><?= h($alert['product_name']) ?> — <?= h($expiry) ?>
+(<a href="/?lizenzen=1&amp;suche=<?= h(rawurlencode($alert['product_name'])) ?>">Lizenzbestand öffnen</a>)</li>
+<?php endforeach ?></ul><p>Diese Hinweise erscheinen im Dashboard; E-Mails werden nicht versendet.</p></section>
+<?php endif ?>
+<?php if ($documentationReviewReminderRows !== []): ?>
+<section class="error" role="status"><h3>Dokumentenprüfungen</h3>
+<ul><?php foreach ($documentationReviewReminderRows as $reminder): ?>
+<?php $reviewLabel = $reminder['days_until'] < 0
+    ? 'Überfällig seit ' . abs($reminder['days_until']) . ' Tagen'
+    : ($reminder['days_until'] === 0 ? 'Heute fällig' : 'Fällig am ' . $reminder['next_review_on']); ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $reminder['id'] ?>"><?= h($reminder['title']) ?></a>
+— <?= h($reviewLabel) ?></li>
+<?php endforeach ?></ul>
+<p>Hinweise erscheinen ab 14 Tage vor dem Prüftermin und bleiben bei Überfälligkeit sichtbar.</p></section>
+<?php endif ?>
 <div class="dashboard-grid">
 <?php if ($canReadInventory): ?>
 <section class="dashboard-card"><h3>Geräteverwaltung</h3>
@@ -1528,8 +2170,316 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <p>Konten anlegen und Berechtigungen vergeben.</p>
 <a class="button" href="/?konten=1">Benutzerkonten öffnen</a></section>
 <?php endif ?>
+<?php if ($canManageTickets): ?>
+<section class="dashboard-card"><h3>Interne Tickets</h3>
+<p>Geräte- und Zubehörmeldungen intern erfassen und bearbeiten.</p>
+<a class="button" href="/?tickets=1">Tickets öffnen</a></section>
+<?php endif ?>
+<?php if ($canReadDocumentation): ?>
+<section class="dashboard-card"><h3>IT-Dokumentation</h3>
+<p>Interne Arbeitsanweisungen sowie System- und Infrastrukturübersichten.</p>
+<a class="button" href="/?dokumentation=1">Dokumentation öffnen</a></section>
+<?php endif ?>
 </div>
 <p class="dashboard-future">Für später vorgesehen: persönliche Dashboard-Elemente und eine Übersicht der Ticketnachrichten. Diese Funktionen sind noch nicht verfügbar.</p>
+<?php endif ?>
+<?php if ($showTickets): ?>
+<h2>Interne Tickets</h2>
+<?php if (isset($_GET['kategorie'])): ?><p role="status">Ticketkategorie wurde <?= $_GET['kategorie'] === 'erstellt' ? 'erstellt' : 'gespeichert' ?>.</p><?php endif ?>
+<?php if (isset($_GET['erstellt'])): ?><p role="status">Ticket wurde erstellt.</p><?php endif ?>
+<?php if (isset($_GET['aktualisiert'])): ?><p role="status">Ticket wurde aktualisiert.</p><?php endif ?>
+<section><h3>Kategorien verwalten</h3>
+<form method="post" action="/?tickets=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_ticket_category">
+<label>Kategoriename (technisch) <input name="category_key" maxlength="30" pattern="[a-z][a-z0-9_]{1,29}" required></label>
+<label>Anzeigename <input name="label" maxlength="60" required></label>
+<label><input type="checkbox" name="active" value="1" checked> Aktiv</label>
+<button>Kategorie anlegen</button></form>
+<?php foreach ($ticketCategoryRows as $category): ?>
+<form method="post" action="/?tickets=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_ticket_category">
+<input type="hidden" name="category_key" value="<?= h($category['category_key']) ?>">
+<strong><?= h($category['category_key']) ?></strong>
+<label>Anzeigename <input name="label" maxlength="60" value="<?= h($category['label']) ?>" required></label>
+<label><input type="checkbox" name="active" value="1" <?= $category['active'] ? 'checked' : '' ?>> Aktiv</label>
+<button>Kategorie speichern</button></form>
+<?php endforeach ?></section>
+<form method="get" action="/">
+<input type="hidden" name="tickets" value="1">
+<label>Suche nach Ticketnummer, Betreff, Beschreibung oder Inventarnummer
+<input type="search" name="ticket_suche" maxlength="150" value="<?= h($ticketFilterValues['search'] ?? '') ?>"></label>
+<label>Status <select name="ticket_status"><option value="">Alle Status</option>
+<?php foreach (TICKET_STATUSES as $key => $label): ?>
+<option value="<?= h($key) ?>" <?= ($ticketFilterValues['status'] ?? '') === $key ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<label>Kategorie <select name="ticket_category"><option value="">Alle Kategorien</option>
+<?php foreach ($ticketCategoryRows as $category): ?>
+<option value="<?= h($category['category_key']) ?>" <?= ($ticketFilterValues['category'] ?? '') === $category['category_key'] ? 'selected' : '' ?>>
+<?= h($category['label'] . ($category['active'] ? '' : ' (inaktiv)')) ?></option>
+<?php endforeach ?></select></label>
+<label>Dringlichkeit <select name="ticket_priority"><option value="">Alle Stufen</option>
+<?php foreach (['normal' => 'Normal', 'urgent' => 'Dringend'] as $key => $label): ?>
+<option value="<?= h($key) ?>" <?= ($ticketFilterValues['priority'] ?? '') === $key ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<label>Zuständig <select name="ticket_assignee"><option value="">Alle Personen</option>
+<?php foreach ($ticketAssigneeRows as $assignee): ?>
+<option value="<?= (int) $assignee['id'] ?>" <?= ($ticketFilterValues['assignee_id'] ?? null) === (int) $assignee['id'] ? 'selected' : '' ?>><?= h($assignee['username']) ?></option>
+<?php endforeach ?></select></label>
+<label>Gerät/Zubehör <select name="ticket_device"><option value="">Alle Inventarobjekte</option>
+<?php foreach ($ticketDeviceRows as $item): ?>
+<option value="<?= (int) $item['id'] ?>" <?= ($ticketFilterValues['device_id'] ?? null) === (int) $item['id'] ? 'selected' : '' ?>>
+<?= h($item['inventory_number'] . ' – ' . $item['designation']) ?></option>
+<?php endforeach ?></select></label>
+<label>Erstellt ab <input type="date" name="ticket_created_from" value="<?= h($ticketFilterValues['created_from'] ?? '') ?>"></label>
+<label>Erstellt bis <input type="date" name="ticket_created_to" value="<?= h($ticketFilterValues['created_to'] ?? '') ?>"></label>
+<button>Suchen und filtern</button><a href="/?tickets=1">Filter zurücksetzen</a>
+</form>
+<section><h3>Neues Ticket</h3>
+<?php if ($ticketDeviceRows === []): ?>
+<p>Es sind keine Inventarobjekte vorhanden. Ein Ticket muss mit einem Gerät oder Zubehör verknüpft sein.</p>
+<?php else: ?>
+<form method="post" action="/?tickets=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="create_ticket">
+<label>Gerät oder Zubehör
+<select name="device_id" required><?php foreach ($ticketDeviceRows as $item): ?>
+<option value="<?= (int) $item['id'] ?>"><?= h($item['inventory_number'] . ' – ' . $item['designation']) ?></option>
+<?php endforeach ?></select></label>
+<label>Kategorie <select name="category" required>
+<?php foreach ($ticketCategoryRows as $category): ?><?php if ($category['active']): ?>
+<option value="<?= h($category['category_key']) ?>"><?= h($category['label']) ?></option>
+<?php endif ?><?php endforeach ?>
+</select></label>
+<label>Dringlichkeit <select name="priority"><option value="normal">Normal</option><option value="urgent">Dringend</option></select></label>
+<p>„Dringend“ nur bei zeitkritischem IT-Bedarf wählen; das Formular ist keine Notfallmeldung.</p>
+<label>Titel <input name="subject" maxlength="150" required></label>
+<label>Beschreibung <textarea name="description" maxlength="10000" required></textarea></label>
+<button>Ticket erstellen</button></form>
+<?php endif ?></section>
+<section><h3>Tickets</h3>
+<p><?= $ticketTotal ?> Treffer – Seite <?= (int) $ticketFilterValues['page'] ?> von <?= $ticketPageCount ?>.</p>
+<?php if ($ticketRows === []): ?><p>Keine Tickets passen zu den Suchkriterien.</p><?php endif ?>
+<?php if ($ticketPageCount > 1): ?><nav class="page-actions" aria-label="Ticketseiten">
+<?php if ($ticketFilterValues['page'] > 1): ?>
+<a class="button" href="<?= h(ticketPageUrl($ticketFilterValues, $ticketFilterValues['page'] - 1)) ?>">Vorherige Seite</a>
+<?php endif ?>
+<?php if ($ticketFilterValues['page'] < $ticketPageCount): ?>
+<a class="button" href="<?= h(ticketPageUrl($ticketFilterValues, $ticketFilterValues['page'] + 1)) ?>">Nächste Seite</a>
+<?php endif ?></nav><?php endif ?>
+<?php if ($ticketRows !== []): ?>
+<table>
+<thead><tr><th scope="col">ID</th><th scope="col">Gerätename</th><th scope="col">Status</th>
+<th scope="col">Erstellungsdatum</th><th scope="col">Dringlichkeit</th><th scope="col">Aktion</th></tr></thead>
+<tbody><?php foreach ($ticketRows as $ticket): ?>
+<tr>
+<td>#<?= (int) $ticket['id'] ?></td>
+<td><?= h($ticket['designation'] ?? 'Inventarobjekt nicht mehr vorhanden') ?>
+<br><small><?= h($ticket['inventory_number'] ?? $ticket['inventory_number_snapshot']) ?></small></td>
+<td><?= h(TICKET_STATUSES[$ticket['status']] ?? $ticket['status']) ?></td>
+<td><?= h((new DateTimeImmutable($ticket['created_at']))->format('d.m.Y')) ?></td>
+<td><?= $ticket['priority'] === 'urgent' ? 'Dringend' : 'Normal' ?></td>
+<td><a class="button icon-button"
+href="<?= h(ticketPageUrl($ticketFilterValues, $ticketFilterValues['page'], (int) $ticket['id'])) ?>#ticket-details"
+aria-label="<?= h('Ticket #' . (int) $ticket['id'] . (in_array($ticket['status'], TICKET_EDITABLE_STATUSES, true) ? ' bearbeiten' : ' ansehen')) ?>"
+title="<?= in_array($ticket['status'], TICKET_EDITABLE_STATUSES, true) ? 'Ticket bearbeiten' : 'Ticket ansehen' ?>">
+<?php if (in_array($ticket['status'], TICKET_EDITABLE_STATUSES, true)): ?>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zm17.71-10.04a1 1 0 0 0 0-1.42l-2.5-2.5a1 1 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 2-1.66z"/></svg>
+<?php else: ?>
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5c-5 0-9.27 3.11-11 7 1.73 3.89 6 7 11 7s9.27-3.11 11-7c-1.73-3.89-6-7-11-7zm0 12a5 5 0 1 1 0-10 5 5 0 0 1 0 10zm0-2a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"/></svg>
+<?php endif ?></a></td>
+</tr>
+<?php endforeach ?></tbody></table>
+<?php endif ?>
+<?php if ($ticketDetails !== null): ?>
+<?php $ticket = $ticketDetails; ?>
+<article class="ticket-card" id="ticket-details">
+<p><a href="<?= h(ticketPageUrl($ticketFilterValues, $ticketFilterValues['page'])) ?>">Zurück zur Ticketliste</a></p>
+<h4>#<?= (int) $ticket['id'] ?> – <?= h($ticket['subject']) ?></h4>
+<p><strong><?= h($ticket['inventory_number'] ?? $ticket['inventory_number_snapshot']) ?></strong>
+<?= h($ticket['designation'] ?? 'Inventarobjekt nicht mehr vorhanden') ?> ·
+<?= h($ticketCategoryRows[$ticket['category']]['label'] ?? $ticket['category']) ?> ·
+<?= $ticket['priority'] === 'urgent' ? 'Dringend' : 'Normal' ?></p>
+<p><?= nl2br(h($ticket['description'])) ?></p>
+<p>Status: <?= h(TICKET_STATUSES[$ticket['status']] ?? $ticket['status']) ?> ·
+Erstellt von <?= h($ticket['creator_name'] ?? 'Deaktiviertes Konto') ?> ·
+Zuständig: <?= h($ticket['assignee_name'] ?? 'Nicht zugewiesen') ?></p>
+<?php $ticketNotes = $ticketMessagesByTicket[(int) $ticket['id']] ?? []; ?>
+<?php if ($ticketNotes !== []): ?><h5>Interne Notizen</h5><ul>
+<?php foreach ($ticketNotes as $message): ?><li><strong><?= h($message['author_name'] ?? 'Deaktiviertes Konto') ?></strong>
+<time><?= h($message['created_at']) ?></time><br><?= nl2br(h($message['body'])) ?></li><?php endforeach ?>
+</ul><?php endif ?>
+<?php if (in_array($ticket['status'], TICKET_EDITABLE_STATUSES, true)): ?>
+<form method="post" action="/?tickets=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="update_ticket">
+<input type="hidden" name="ticket_id" value="<?= (int) $ticket['id'] ?>">
+<label>Status <select name="status"><?php foreach (TICKET_EDITABLE_STATUSES as $key): $label = TICKET_STATUSES[$key]; ?>
+<option value="<?= h($key) ?>" <?= $ticket['status'] === $key ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<label>Zuständig <select name="assignee_id"><option value="">Nicht zugewiesen</option>
+<?php foreach ($ticketAssigneeRows as $assignee): ?><option value="<?= (int) $assignee['id'] ?>"
+<?= (int) $ticket['assigned_to'] === (int) $assignee['id'] ? 'selected' : '' ?>><?= h($assignee['username']) ?></option><?php endforeach ?>
+</select></label>
+<label>Interne Notiz <textarea name="note" maxlength="4000"></textarea></label>
+<button>Ticket aktualisieren</button></form>
+<?php else: ?><p>Dieses Ticket ist deaktiviert oder archiviert und bleibt bis zur Klärung der Aufbewahrung unverändert.</p>
+<?php endif ?>
+</article>
+<?php endif ?>
+</section>
+<?php endif ?>
+<?php if ($showDocumentation): ?>
+<h2>IT-Dokumentation</h2>
+<?php if (isset($_GET['erstellt'])): ?><p role="status">Das Dokument wurde erstellt.</p><?php endif ?>
+<?php if (isset($_GET['gespeichert'])): ?><p role="status">Eine neue Dokumentfassung wurde gespeichert.</p><?php endif ?>
+<?php if (isset($_GET['wiederhergestellt'])): ?><p role="status">Die ausgewählte Fassung wurde als neue Version wiederhergestellt.</p><?php endif ?>
+<?php if (isset($_GET['geprueft'])): ?><p role="status">Die Prüfung wurde bestätigt; der neue Prüftermin ist gespeichert.</p><?php endif ?>
+<?php if (isset($_GET['archiviert'])): ?><p role="status">Das Dokument wurde archiviert. Fassungen und Verknüpfungen bleiben erhalten.</p><?php endif ?>
+<?php if (isset($_GET['reaktiviert'])): ?><p role="status">Das Dokument wurde aus dem Archiv wiederhergestellt.</p><?php endif ?>
+<?php if ($documentationDocument !== null): ?>
+<p><a class="button" href="<?= $documentationDocument['archived_at'] !== null
+    ? '/?dokumentation=1&amp;dokumentation_status=archived' : '/?dokumentation=1' ?>">Zur Dokumentenübersicht</a>
+<?php if ($canManageDocumentation && !$documentationEditMode && $documentationDocument['archived_at'] === null): ?>
+<a class="button" href="/?dokumentation=1&amp;bearbeiten=<?= (int) $documentationDocument['id'] ?>">Dokument bearbeiten</a>
+<?php endif ?></p>
+<?php if (!$documentationEditMode): ?>
+<?php if ($documentationSelectedVersion !== null): ?>
+<article><h3>Fassung <?= (int) $documentationSelectedVersion['version_number'] ?>:
+<?= h($documentationSelectedVersion['title']) ?></h3>
+<p><?= h((string) $documentationSelectedVersion['created_at']) ?>
+ · <?= h($documentationSelectedVersion['author_name'] ?? 'Deaktiviertes Konto') ?>
+ · <?= $documentationSelectedVersion['is_restricted'] ? 'Eingeschränkt' : 'IT-intern' ?></p>
+<pre><?= h($documentationSelectedVersion['markdown_content']) ?></pre></article>
+<?php endif ?>
+<article>
+<h3><?= h($documentationDocument['title']) ?></h3>
+<p><?= h(DOCUMENT_TYPES[$documentationDocument['document_type']] ?? $documentationDocument['document_type']) ?>
+ · <?= $documentationDocument['is_restricted'] ? 'Eingeschränkt' : 'IT-intern' ?>
+ · Verantwortlich: <?= h($documentationDocument['responsible_name'] ?? 'Nicht verfügbar') ?>
+ · Nächste Prüfung: <?= h((string) $documentationDocument['next_review_on']) ?>
+ · Version <?= (int) $documentationDocument['current_version'] ?></p>
+<?php if ($documentationDocument['archived_at'] !== null): ?>
+<p role="status">Archiviert am <?= h((new DateTimeImmutable($documentationDocument['archived_at']))->format('d.m.Y')) ?>. Das Dokument ist schreibgeschützt.</p>
+<?php if ($canManageDocumentation): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unarchive_documentation">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<button>Aus Archiv wiederherstellen</button></form>
+<?php endif ?>
+<?php elseif ($canManageDocumentation): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="archive_documentation">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<button>Dokument archivieren</button></form>
+<?php endif ?>
+<pre><?= h($documentationDocument['markdown_content']) ?></pre>
+<?php if ($documentationDocument['archived_at'] === null
+    && (int) $documentationDocument['responsible_id'] === (int) $user['id']): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="confirm_documentation_review">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<?php $suggestedReviewDate = (new DateTimeImmutable('today'))->modify('+12 months')->format('Y-m-d'); ?>
+<label>Nächster Prüftermin
+<input type="date" name="next_review_on" min="<?= h((new DateTimeImmutable('today'))->modify('+1 day')->format('Y-m-d')) ?>"
+value="<?= h($suggestedReviewDate) ?>" required></label>
+<p>Vorschlag: zwölf Monate ab heute. Du kannst den Termin an den Prüfzyklus anpassen.</p>
+<button>Prüfung bestätigen</button></form>
+<?php endif ?>
+</article>
+<?php else: ?>
+<h3>Dokument bearbeiten</h3>
+<?php endif ?>
+<?php endif ?>
+<?php if ($canManageDocumentation): ?>
+<section><h3><?= $documentationEditMode ? 'Neue Dokumentfassung' : 'Dokument erstellen' ?></h3>
+<form method="post" action="/?dokumentation=1<?= $documentationEditMode ? '&amp;dokument=' . (int) $documentationDocument['id'] : '' ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>">
+<input type="hidden" name="action" value="<?= $documentationEditMode ? 'update_documentation' : 'create_documentation' ?>">
+<?php if ($documentationEditMode): ?><input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>"><?php endif ?>
+<label>Titel <input name="title" maxlength="180" required value="<?= h((string) ($documentationDocument['title'] ?? '')) ?>"></label>
+<label>Dokumenttyp <select name="document_type" required>
+<?php foreach (DOCUMENT_TYPES as $key => $label): ?>
+<option value="<?= h($key) ?>" <?= ($documentationDocument['document_type'] ?? '') === $key ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<?php
+$initialResponsibleId = (int) ($documentationDocument['responsible_id'] ?? $user['id']);
+$activeResponsibleIds = array_map('intval', array_column($documentationResponsibleRows, 'id'));
+if (!in_array($initialResponsibleId, $activeResponsibleIds, true)) {
+    $initialResponsibleId = 0;
+}
+?>
+<label>Verantwortliche Person <select name="responsible_id" required>
+<option value="" disabled <?= $initialResponsibleId === 0 ? 'selected' : '' ?>>Bitte auswählen</option>
+<?php foreach ($documentationResponsibleRows as $responsible): ?>
+<option value="<?= (int) $responsible['id'] ?>" <?= $initialResponsibleId === (int) $responsible['id'] ? 'selected' : '' ?>>
+<?= h($responsible['username']) ?><?= $responsible['can_read_restricted_documents']
+    ? ' (Leserecht für eingeschränkte Dokumente)' : '' ?></option>
+<?php endforeach ?></select></label>
+<label>Nächstes Prüfdatum <input type="date" name="next_review_on" required value="<?= h((string) ($documentationDocument['next_review_on'] ?? '')) ?>"></label>
+<?php if (documentationCanRead($db, (int) $user['id'], true, $twoFactorComplete)): ?>
+<label><input type="checkbox" name="is_restricted" value="1" <?= !empty($documentationDocument['is_restricted']) ? 'checked' : '' ?>>
+Eingeschränkt (verantwortliche Person benötigt Leserecht; Zugriff erfordert Leserecht und abgeschlossene 2FA)</label>
+<?php endif ?>
+<label>Inhalt (Markdown) <textarea name="markdown_content" maxlength="100000" required><?= h((string) ($documentationDocument['markdown_content'] ?? '')) ?></textarea></label>
+<button><?= $documentationEditMode ? 'Neue Version speichern' : 'Dokument erstellen' ?></button>
+<?php if ($documentationEditMode): ?><a class="button" href="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">Abbrechen</a><?php endif ?>
+</form></section>
+<?php endif ?>
+<?php if ($documentationDocument !== null && !$documentationEditMode): ?>
+<section><h3>Versionsverlauf</h3>
+<?php if ($documentationVersions === []): ?><p>Keine zugänglichen früheren Fassungen.</p><?php endif ?>
+<?php foreach ($documentationVersions as $version): ?>
+<article><h4>Version <?= (int) $version['version_number'] ?> – <?= h($version['title']) ?></h4>
+<p><?= h((string) $version['created_at']) ?> · <?= h(DOCUMENT_TYPES[$version['document_type']] ?? $version['document_type']) ?>
+ · <?= h($version['author_name'] ?? 'Deaktiviertes Konto') ?><?= $version['is_restricted'] ? ' · Eingeschränkt' : '' ?></p>
+<a class="button" href="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>&amp;version=<?= (int) $version['version_number'] ?>">
+Fassung ansehen</a>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null
+    && (int) $version['version_number'] !== (int) $documentationDocument['current_version']): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="restore_documentation">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="version_number" value="<?= (int) $version['version_number'] ?>">
+<button>Als neue Version wiederherstellen</button></form>
+<?php endif ?></article>
+<?php endforeach ?></section>
+<?php endif ?>
+<?php if ($documentationDocument === null): ?>
+<?php if ($documentationFilterError !== null): ?>
+<p class="error" role="alert"><?= h($documentationFilterError) ?></p>
+<?php endif ?>
+<form method="get" action="/">
+<input type="hidden" name="dokumentation" value="1">
+<label>Suche in Titel und Inhalt
+<input name="dokumentation_suche" maxlength="150" value="<?= h($documentationFilters['search']) ?>"></label>
+<label>Dokumenttyp <select name="dokumentation_typ">
+<option value="">Alle Dokumenttypen</option>
+<?php foreach (DOCUMENT_TYPES as $key => $label): ?>
+<option value="<?= h($key) ?>" <?= $documentationFilters['document_type'] === $key ? 'selected' : '' ?>><?= h($label) ?></option>
+<?php endforeach ?></select></label>
+<label>Prüftermin <select name="dokumentation_pruefung">
+<option value="">Alle Prüftermine</option>
+<option value="due" <?= $documentationFilters['review'] === 'due' ? 'selected' : '' ?>>Überfällig oder heute fällig</option>
+<option value="soon" <?= $documentationFilters['review'] === 'soon' ? 'selected' : '' ?>>Bald fällig (nächste 14 Tage)</option>
+</select></label>
+<label>Status <select name="dokumentation_status">
+<option value="active" <?= $documentationFilters['status'] === 'active' ? 'selected' : '' ?>>Aktive Dokumente</option>
+<option value="archived" <?= $documentationFilters['status'] === 'archived' ? 'selected' : '' ?>>Archivierte Dokumente</option>
+<option value="all" <?= $documentationFilters['status'] === 'all' ? 'selected' : '' ?>>Alle Dokumente</option>
+</select></label>
+<p>Zielgruppe: IT</p>
+<button>Dokumente suchen</button>
+<a class="button" href="/?dokumentation=1">Filter zurücksetzen</a>
+</form>
+<section><h3><?= $documentationFilters['status'] === 'archived' ? 'Archivierte Dokumente' : 'Dokumente' ?></h3>
+<?php if ($documentationRows === []): ?><p>Es sind keine zugänglichen Dokumente vorhanden.</p><?php else: ?>
+<ul><?php foreach ($documentationRows as $document): ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $document['id'] ?>"><?= h($document['title']) ?></a>
+ · <?= h(DOCUMENT_TYPES[$document['document_type']] ?? $document['document_type']) ?>
+<?= $document['archived_at'] !== null ? ' · Archiviert' : '' ?>
+ · <?= $document['is_restricted'] ? 'Eingeschränkt' : 'IT-intern' ?>
+ · Verantwortlich: <?= h($document['responsible_name'] ?? 'Nicht verfügbar') ?>
+ · Prüfung bis <?= h((string) $document['next_review_on']) ?></li>
+<?php endforeach ?></ul><?php endif ?></section>
+<?php endif ?>
 <?php endif ?>
 <?php if ($showLicenses): ?>
 <h2>Lizenzverwaltung</h2>
@@ -1546,7 +2496,12 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <p class="error" role="status">Der Lizenzkatalog ist noch nicht eingerichtet. Die Tabellenmigration muss zuerst im Wartungsmodus ausgeführt werden.</p>
 <?php else: ?>
 <?php if (isset($_GET['importiert'])): ?><p role="status">Lizenzmetadaten wurden importiert.</p><?php endif ?>
+<?php if (isset($_GET['hinweis_gespeichert'])): ?><p role="status">Ablaufhinweis gespeichert.</p><?php endif ?>
+<?php if (isset($_GET['hinweis_entfernt'])): ?><p role="status">Ablaufhinweis entfernt.</p><?php endif ?>
 <?php if ($canManageLicenses): ?>
+<?php if (!$licenseImportIdsAvailable): ?>
+<p class="error" role="status">Für den Erstimport fehlt die additive Migration stabiler Import-IDs.</p>
+<?php else: ?>
 <details><summary>Lizenzmetadaten-Erstimport</summary>
 <p>Nur für einen leeren Lizenzkatalog. Zwei UTF-8-CSV-Dateien gemäß Anleitung, höchstens 250 Datensätze und 512 KiB je Datei. Keine Lizenzschlüssel importieren.</p>
 <form method="post" action="/?lizenzen=1" enctype="multipart/form-data">
@@ -1570,13 +2525,17 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="cancel_license_import">
 <button>Vorschau verwerfen</button></form></section>
 <?php endif ?><?php endif ?>
+<?php endif ?>
+<?php if (!$licenseExpiryRemindersAvailable): ?>
+<p class="error" role="status">Lizenzablaufhinweise sind noch nicht eingerichtet. Die additive Migration fehlt.</p>
+<?php endif ?>
 <?php if ($licenseKeyStorageAvailable): ?>
 <p>Schlüssel werden verschlüsselt gespeichert. Die Klartextanzeige erfordert das separate Schlüsselrecht und eine abgeschlossene 2FA. Trage keine Schlüssel in Notiz- oder Vertragsfelder ein.</p>
 <?php else: ?>
 <p class="error" role="status">Die verschlüsselte Schlüsselverwaltung ist noch nicht eingerichtet. Führe zuerst die dokumentierte Schlüsseltabellenmigration aus.</p>
 <?php endif ?>
 <?php if ($licenseKeyStorageAvailable && canViewLicenseKeys($user) && !$twoFactorComplete): ?>
-<p role="status">Für die Klartextanzeige ist eine abgeschlossene 2FA erforderlich. <a href="/?profil=1">2FA im Profil einrichten</a>.</p>
+<p role="status">Für Klartextanzeige, exakte Schlüsselsuche und CSV-Export ist eine abgeschlossene 2FA erforderlich. <a href="/?profil=1">2FA im Profil einrichten</a>.</p>
 <?php endif ?>
 <?php if (!$licenseDeviceAssignmentsAvailable): ?>
 <p class="error" role="status">Geräte-Lizenzzuordnungen sind noch nicht eingerichtet. Führe zuerst die dokumentierte Tabellenmigration aus.</p>
@@ -1652,9 +2611,34 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <option value="<?= h($value) ?>" <?= $licenseOccupancyFilter === $value ? 'selected' : '' ?>><?= h($label) ?></option>
 <?php endforeach ?></select></label>
 <p>Der Belegungsfilter berücksichtigt Geräte-, Benutzer- und Standortzuordnungen sowie erfasste Concurrent-Belegung. Standortlizenzen sind nur unter „Mindestens eine Zuordnung“ enthalten. Installationslizenzen und nicht erfasste Concurrent-Belegung werden nicht ausgewertet.</p>
-<button>Suchen und filtern</button><button name="lizenzexport" value="1">Gefilterte Bestände als CSV exportieren</button>
+<button>Suchen und filtern</button>
+<?php if ($twoFactorComplete): ?><button name="lizenzexport" value="1">Gefilterte Bestände als CSV exportieren</button>
+<?php else: ?><span>CSV-Export erst nach abgeschlossener 2FA verfügbar. <a href="/?profil=1">2FA einrichten</a>.</span><?php endif ?>
 <a href="/?lizenzen=1">Filter zurücksetzen</a></form>
-<p>Der CSV-Export enthält Bestandsmetadaten und die neueste Laufzeit, aber keine Schlüssel, Zuordnungen oder Bemerkungen. Er ist keine Datensicherung.</p>
+<p>Der CSV-Export erfordert eine abgeschlossene 2FA und wird protokolliert. Er enthält Bestandsmetadaten und die neueste Laufzeit, aber keine Schlüssel, Zuordnungen oder Bemerkungen; er ist keine Datensicherung.</p>
+<?php if ($licenseKeyStorageAvailable && $canDisplayLicenseKeys): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="search_license_key">
+<label>Lizenzschlüssel exakt suchen
+<input type="password" name="license_key" maxlength="4096" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+<button>Exakt suchen</button></form>
+<?php endif ?>
+<?php if ($licenseKeySearchPoolIds !== null): ?>
+<?php $matchingKeyPools = array_values(array_filter($licensePoolRows, static fn (array $pool): bool =>
+    in_array((int) $pool['id'], $licenseKeySearchPoolIds, true))); ?>
+<section role="status"><h3>Ergebnis der exakten Schlüsselsuche</h3>
+<?php if ($licenseKeySearchPoolIds === []): ?>
+<p>Kein aktiver Treffer gefunden. Der Schlüssel wurde nicht angezeigt.</p>
+<?php elseif ($matchingKeyPools === []): ?>
+<p>Der Treffer ist inzwischen nicht mehr verfügbar. Bitte erneut suchen.</p>
+<?php else: ?>
+<p>Passende Lizenzbestände; der Schlüssel wird nicht angezeigt.</p><ul>
+<?php foreach ($matchingKeyPools as $matchingPool): ?>
+<li><a href="#license-pool-<?= (int) $matchingPool['id'] ?>"><?= h($matchingPool['product_name']) ?>
+(Bestand #<?= (int) $matchingPool['id'] ?>)</a></li>
+<?php endforeach ?></ul>
+<?php endif ?></section>
+<?php endif ?>
 <h3>Lizenzbestände</h3>
 <?php if ($licensePoolRows === []): ?><p>Keine Lizenzbestände gefunden.</p><?php else: ?>
 <div class="table-wrap"><table><thead><tr><th>Produkt</th><th>Modell</th><th>Plätze</th><th>Status</th>
@@ -1664,7 +2648,8 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <?php $poolAssignments = $licenseAssignmentsByPool[(int) $pool['id']] ?? []; ?>
 <?php $poolUserAssignments = $licenseUserAssignmentsByPool[(int) $pool['id']] ?? []; ?>
 <?php $poolConcurrentUsage = $licenseConcurrentUsageByPool[(int) $pool['id']] ?? null; ?>
-<tr><td><?= h($pool['product_name'] . ($pool['publisher'] !== '' ? ' – ' . $pool['publisher'] : '')) ?></td>
+<?php $poolReminder = $licenseExpiryReminderSettingsByPool[(int) $pool['id']] ?? null; ?>
+<tr id="license-pool-<?= (int) $pool['id'] ?>"><td><?= h($pool['product_name'] . ($pool['publisher'] !== '' ? ' – ' . $pool['publisher'] : '')) ?></td>
 <td><?= h(licenseModelLabels()[$pool['license_model']] ?? $pool['license_model']) ?></td>
 <td><?= $pool['purchased_quantity'] === null ? 'Unbegrenzt' : h((string) $pool['purchased_quantity']) ?>
 <?php if ($licenseDeviceAssignmentsAvailable && $pool['license_model'] === 'device'): ?>
@@ -1693,6 +2678,32 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <td><?= $pool['purchase_price'] === null ? '—' : h(number_format((float) $pool['purchase_price'], 2, ',', '.')) ?></td>
 <td><?= h($pool['contract_reference']) ?></td><td>
 <?php $poolPeriods = $licensePeriodsByPool[(int) $pool['id']] ?? []; ?>
+<?php if ($licenseExpiryRemindersAvailable && $canManageLicenses): ?>
+<details><summary>Ablaufhinweis<?= $poolReminder === null ? ' einrichten' : ' bearbeiten' ?></summary>
+<p>Der Hinweis erscheint im Dashboard der ausgewählten aktiven Konten mit Inventar-Leserecht. Es wird keine E-Mail versendet.</p>
+<?php if ($pool['status'] !== 'archived'): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_expiry_reminder">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<label>Vorlaufzeit in Tagen <input type="number" name="lead_days" min="0" max="9999" step="1"
+value="<?= h((string) ($poolReminder['lead_days'] ?? 30)) ?>" required></label>
+<fieldset><legend>Empfänger</legend>
+<?php if ($licenseExpiryRecipientRows === []): ?><p>Es gibt keine aktiven Konten mit Inventar-Leserecht.</p><?php endif ?>
+<?php foreach ($licenseExpiryRecipientRows as $recipient): ?>
+<label><input type="checkbox" name="recipient_ids[]" value="<?= (int) $recipient['id'] ?>"
+<?= in_array((int) $recipient['id'], $poolReminder['recipients'] ?? [], true) ? 'checked' : '' ?>>
+<?= h($recipient['username']) ?></label>
+<?php endforeach ?></fieldset>
+<button <?= $licenseExpiryRecipientRows === [] ? 'disabled' : '' ?>>Ablaufhinweis speichern</button></form>
+<?php endif ?>
+<?php if ($poolReminder !== null): ?>
+<form method="post" action="/?lizenzen=1">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="clear_license_expiry_reminder">
+<input type="hidden" name="pool_id" value="<?= (int) $pool['id'] ?>">
+<label><input type="checkbox" name="confirm_clear_reminder" value="1" required> Ablaufhinweis entfernen bestätigen</label>
+<button>Hinweis entfernen</button></form>
+<?php endif ?></details>
+<?php endif ?>
 <?php if ($licenseConcurrentUsageAvailable && $pool['license_model'] === 'concurrent'): ?>
 <details><summary>Manuelle Concurrent-Belegung</summary>
 <p>Keine Live-Überwachung. <?= $poolConcurrentUsage === null ? 'Belegung nicht erfasst.' : 'Zuletzt erfasst: ' . h($poolConcurrentUsage['updated_at']) . ' (UTC).' ?></p>
@@ -1910,6 +2921,14 @@ value="<?= $poolConcurrentUsage === null ? '' : (int) $poolConcurrentUsage['usag
 <label><input type="checkbox" name="can_view_license_keys" value="1"> Lizenzschlüssel im Klartext ansehen</label>
 <p>Die Klartextanzeige benötigt dieses separate Recht und eine abgeschlossene 2FA. Administratoren erhalten die Rechte nicht automatisch.</p>
 <?php endif ?>
+<?php if ($ticketPermissionAvailable): ?>
+<label><input type="checkbox" name="can_manage_tickets" value="1"> Interne Tickets verwalten</label>
+<?php endif ?>
+<?php if ($documentationAccessAvailable): ?>
+<label><input type="checkbox" name="can_manage_documentation" value="1"> IT-Dokumentation erstellen und bearbeiten</label>
+<label><input type="checkbox" name="can_read_restricted_documents" value="1"> Eingeschränkte Dokumente lesen</label>
+<p>Der Zugriff auf eingeschränkte Dokumente erfordert zusätzlich IT-Gruppenmitgliedschaft und abgeschlossene 2FA.</p>
+<?php endif ?>
 <label>2FA-Profil <select name="two_factor_profile"><option value="it_team">IT-Team</option><option value="read_only">Lesend</option></select></label>
 <p>Neue Konten erhalten standardmäßig weder Inventarzugriff noch Lizenzrechte. Passwörter müssen 12 bis 72 Bytes lang sein.</p>
 <button>Benutzerkonto anlegen</button></form>
@@ -1918,6 +2937,12 @@ value="<?= $poolConcurrentUsage === null ? '' : (int) $poolConcurrentUsage['usag
 <?php endif ?>
 <?php if (!$licensePermissionsAvailable): ?>
 <p class="error">Lizenzberechtigungen sind nicht eingerichtet. Rechte können erst nach der vorgesehenen Migration vergeben werden.</p>
+<?php endif ?>
+<?php if (!$ticketPermissionAvailable): ?>
+<p class="error">Ticketberechtigungen sind nicht eingerichtet. Die Ticketmigration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php endif ?>
+<?php if (!$documentationAccessAvailable): ?>
+<p class="error">Dokumentationsrechte und die IT-Zielgruppe sind noch nicht eingerichtet. Die Dokumentationsmigration muss zuerst im Wartungsmodus ausgeführt werden.</p>
 <?php endif ?>
 <?php if ($adminCountWithTwoFactor < 2): ?><p class="error">Für die Produktivfreigabe sind mindestens zwei aktive persönliche Administratorkonten mit 2FA erforderlich.</p><?php endif ?>
 <h3>2FA-Pflicht nach Profil</h3><p>Profile vergeben keine fachlichen Rechte. Für Administratoren ist 2FA immer verpflichtend. Neue Pflichten gelten bei der nächsten Anmeldung.</p>
@@ -1929,6 +2954,8 @@ value="<?= $poolConcurrentUsage === null ? '' : (int) $poolConcurrentUsage['usag
 <table><thead><tr><th>Benutzername</th><th>Administration</th><th>Inventareinstellungen</th>
 <?php if ($inventoryAccessPermissionsAvailable): ?><th>Inventarzugriff</th><?php endif ?>
 <?php if ($licensePermissionsAvailable): ?><th>Lizenzrechte</th><?php endif ?>
+<?php if ($ticketPermissionAvailable): ?><th>Ticketrecht</th><?php endif ?>
+<?php if ($documentationAccessAvailable): ?><th>Dokumentationsrechte</th><th>Dokumentationszielgruppe</th><?php endif ?>
 <th>2FA-Profil und Status</th><th>Status</th></tr></thead><tbody>
 <?php foreach ($accounts as $account): ?><tr><td><?= h($account['username']) ?></td>
 <td><?= $account['can_manage_users'] ? 'Ja' : 'Nein' ?></td><td>
@@ -1950,6 +2977,23 @@ value="<?= $poolConcurrentUsage === null ? '' : (int) $poolConcurrentUsage['usag
 <label><input type="checkbox" name="can_view_license_keys" value="1" <?= $account['can_view_license_keys'] ? 'checked' : '' ?>> Schlüssel im Klartext anzeigen</label>
 <p>Klartextanzeige erfordert abgeschlossene 2FA; Administration gewährt kein automatisches Schlüsselrecht.</p>
 <button>Rechte speichern</button></form></td><?php endif ?>
+<?php if ($ticketPermissionAvailable): ?><td><form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_ticket_permission">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label><input type="checkbox" name="can_manage_tickets" value="1" <?= $account['can_manage_tickets'] ? 'checked' : '' ?>> Interne Tickets verwalten</label>
+<button>Recht speichern</button></form></td><?php endif ?>
+<?php if ($documentationAccessAvailable): ?><td><form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_documentation_permissions">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label><input type="checkbox" name="can_manage_documentation" value="1" <?= $account['can_manage_documentation'] ? 'checked' : '' ?>> Erstellen und bearbeiten</label>
+<label><input type="checkbox" name="can_read_restricted_documents" value="1" <?= $account['can_read_restricted_documents'] ? 'checked' : '' ?>> Eingeschränkt lesen</label>
+<p>Eingeschränkt lesen erfordert zusätzlich IT-Gruppenmitgliedschaft und abgeschlossene 2FA.</p>
+<button>Rechte speichern</button></form></td>
+<td><form method="post">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_documentation_group_membership">
+<input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
+<label><input type="checkbox" name="member" value="1" <?= in_array((int) $account['id'], $documentationGroupMemberIds, true) ? 'checked' : '' ?>> Mitglied der Zielgruppe IT</label>
+<button>Mitgliedschaft speichern</button></form></td><?php endif ?>
 <td><form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_two_factor_profile">
 <input type="hidden" name="account_id" value="<?= (int) $account['id'] ?>">
 <label>2FA-Profil <select name="two_factor_profile"><option value="it_team" <?= $account['two_factor_profile'] === 'it_team' ? 'selected' : '' ?>>IT-Team</option>

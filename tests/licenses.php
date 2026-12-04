@@ -26,7 +26,7 @@ function expectLicenseCatalogException(string $class, callable $action): void
 }
 
 $csv = licenseMetadataCsv([[
-    'id' => 42, 'product_name' => ' ="Gefährlich"', 'publisher' => "Text;\"Zitat\"\nZeile",
+    'import_id' => '42', 'product_name' => ' ="Gefährlich"', 'publisher' => "Text;\"Zitat\"\nZeile",
     'license_model' => 'device', 'purchased_quantity' => 2, 'status' => 'active',
     'supplier' => "\tFormel", 'purchase_date' => null, 'purchase_price' => '12.50',
     'contract_reference' => '+1', 'valid_from' => '2025-01-01', 'expires_on' => null,
@@ -39,7 +39,7 @@ $headers = fgetcsv($stream, 0, ';', '"', '');
 $row = fgetcsv($stream, 0, ';', '"', '');
 fclose($stream);
 expectLicenseCatalog(str_starts_with($csv, "\xEF\xBB\xBF") && count($headers) === 13 && count($row) === 13
-    && $row[1] === "' =\"Gefährlich\"" && $row[2] === "Text;\"Zitat\"\nZeile"
+    && $row[0] === '42' && $row[1] === "' =\"Gefährlich\"" && $row[2] === "Text;\"Zitat\"\nZeile"
     && $row[6] === "'\tFormel" && $row[9] === "'+1" && $row[7] === ''
     && !str_contains($csv, 'GEHEIM'), 'CSV-Export ist fehlerhaft oder enthält ausgeschlossene Daten.');
 

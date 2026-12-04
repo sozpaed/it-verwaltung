@@ -8,8 +8,7 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
 
 - Das Dashboard ist die Startseite und bietet Einstiege in die vorhandenen
   Bereiche. Die Geräteübersicht ist eine eigene Seite. Eine spätere
-  Personalisierung und Ticketnachrichten sind vorgesehen, aber noch nicht
-  implementiert.
+  Personalisierung bleibt vorgesehen.
 - Die Geräteübersicht durchsucht aktuelle und frühere Inventarnummern,
   Seriennummern, Produktnamen und Modelle. Bei gelöschten Geräten zeigt die
   Suche vorhandene minimierte Historieneinträge mit Nummer und Löschzeitpunkt.
@@ -95,6 +94,41 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
   alle derzeitigen Rechte entzogen und bestehende Sitzungen ungültig gemacht.
   Das eigene Konto kann nicht deaktiviert werden. Reaktivierung und endgültige
   Kontolöschung sind noch nicht verfügbar.
+- Interne Tickets können nur Konten mit separat vergebenem Ticketrecht
+  einsehen und bearbeiten. Jedes Ticket ist mit einem Inventarobjekt verknüpft;
+  Tickets lassen sich kategorisieren, zuweisen, im Status ändern und mit
+  internen Notizen ergänzen. Die Ticketübersicht zeigt die Treffer tabellarisch;
+  Details und Bearbeitung werden pro Ticket über die Aktionsschaltfläche geöffnet.
+  Kategorien können Ticketberechtigte pflegen. Die
+  interne Liste unterstützt Suche nach Ticketnummer, Betreff, Beschreibung
+  und Inventarnummer sowie Filter nach Status, Kategorie, Dringlichkeit,
+  zuständiger Person, Erstellungszeitraum und Inventarobjekt; die Ergebnisse
+  sind seitenweise mit 50 Tickets abrufbar. Öffentliche
+  Meldungen, E-Mail, Anhänge und automatische Archivierung sind noch nicht
+  umgesetzt. Deaktivierte oder archivierte Tickets sind bis zur Freigabe der
+  Aufbewahrungsregeln nur lesbar.
+- Die IT-Dokumentation ist auf aktive Mitglieder der festen IT-Zielgruppe
+  beschränkt. Ein separates Recht steuert Erstellen und Bearbeiten;
+  eingeschränkte Dokumente erfordern zusätzlich ein Leserecht und eine
+  abgeschlossene 2FA. Dokumente werden als Markdown mit Typ, verantwortlicher
+  Person und nächstem Prüfdatum geführt. Änderungen und Wiederherstellungen
+  erzeugen unveränderliche Fassungen; frühere Inhalte werden nur nach
+  derselben Dokument- und Einstufungsprüfung angezeigt. Markdown wird derzeit
+  sicher als Text ausgegeben, nicht als HTML gerendert. Zugriffe auf
+  eingeschränkte Dokumente und Fassungen werden protokolliert.
+  Verantwortliche sehen ab 14 Tagen vor dem Prüftermin und bei Überfälligkeit
+  einen Dashboard-Hinweis. Nur sie können die Prüfung bestätigen; der nächste
+  Termin ist zunächst auf zwölf Monate vorgeschlagen und bleibt änderbar.
+  Die Bestätigung erzeugt eine nachvollziehbare Fassung ohne Inhaltsänderung.
+  Verantwortliche eingeschränkter Dokumente benötigen selbst das Leserecht;
+  ihr Recht, ihre IT-Mitgliedschaft oder ihr Konto können erst nach
+  Neuzuweisung aktiver Dokumente entzogen werden. Die Übersicht durchsucht
+  Titel und Markdown-Inhalt und filtert nach Dokumenttyp, Prüffälligkeit und
+  Archivstatus. Berechtigte können Dokumente reversibel archivieren und
+  wiederherstellen; Fassungen bleiben erhalten und archivierte Dokumente sind
+  schreibgeschützt. Die Zielgruppe ist derzeit fest auf IT begrenzt.
+  Beziehungen zu Inventar/Lizenzen/Tickets, PDF-Ausgabe und endgültige Löschung
+  sind noch nicht umgesetzt.
 - Über das Profilmenü oben rechts können angemeldete Benutzer ihr Passwort
   unter Angabe des bisherigen Passworts ändern oder sich abmelden. Nach einer
   Passwortänderung werden andere Sitzungen beim nächsten Aufruf abgemeldet.
@@ -268,9 +302,10 @@ Tabellen bereits im initialen Schema.
 Die Lizenzübersicht zeigt Metadaten nur Benutzern mit Inventar-Leserecht.
 Änderungen sind aktiven Konten mit separat vergebenem Lizenzverwaltungsrecht
 vorbehalten und werden im Sicherheitsprotokoll festgehalten. Lizenzschlüssel
-werden im nächsten Abschnitt behandelt. Geplante und abgelaufene Laufzeiten werden in der Übersicht aus
-dem jeweils neuesten Zeitraum abgeleitet; Benachrichtigungen oder
-Dashboard-Erinnerungen sind noch nicht enthalten.
+werden im nächsten Abschnitt behandelt. Geplante und abgelaufene Laufzeiten
+werden aus dem jeweils neuesten Zeitraum abgeleitet. Konfigurierte
+Ablaufhinweise erscheinen im Dashboard ausgewählter Konten; E-Mail und
+automatische Hintergrundaufgaben sind nicht eingerichtet.
 Die Suche lässt sich mit Filtern nach Lizenzmodell, Status und Ablaufdatum
 kombinieren. Beim Ablaufzeitraum sind beide Grenzen einschließlich; Bestände
 ohne Ablaufdatum der neuesten Laufzeit erscheinen nur ohne Datumsfilter.
@@ -290,11 +325,34 @@ gefiltert. Installationslizenzen sowie Bestände mit noch nicht eingerichteter
 Zuordnungstabelle werden nicht ausgewertet; die Übersicht weist darauf hin.
 
 Inventar-Leseberechtigte können die mit den aktuellen Formularwerten gefilterten
-Bestände als UTF-8-CSV exportieren. Enthalten sind Bestandsmetadaten und die
-neueste Laufzeit; Schlüssel, Zuordnungen, Bemerkungen und frühere Laufzeiten
-fehlen. Der Export ist keine Datensicherung und keine Importvorlage.
+Bestände als UTF-8-CSV exportieren. Enthalten sind Bestandsmetadaten, die
+dauerhafte Bestands-Import-ID (nach deren Migration) und die neueste Laufzeit;
+Schlüssel, Zuordnungen, Bemerkungen und frühere Laufzeiten fehlen. Der Export
+erfordert eine abgeschlossene 2FA und wird protokolliert. Er ist keine
+Datensicherung und keine Importvorlage.
 Formelähnliche Zellwerte erhalten zum Schutz beim Öffnen in
 Tabellenprogrammen ein vorangestelltes Apostroph.
+
+### Lizenzablaufhinweise
+
+Lizenzverwalter können für jeden nicht archivierten Bestand eine Vorlaufzeit
+von 0 bis 9999 Tagen einstellen (Vorgabe 30) und aktive Anwendungskonten mit
+Inventar-Leserecht als Empfänger auswählen. Hinweise erscheinen nur diesen
+Konten im Dashboard. Sie berücksichtigen die neueste Laufzeit, sobald sie
+begonnen hat; abgelaufene Bestände bleiben bis zur Verlängerung, Stilllegung
+oder Archivierung sichtbar. E-Mail und automatische Hintergrundaufgaben sind
+nicht eingerichtet.
+
+Neue Datenbanken enthalten die beiden Reminder-Tabellen. Bei bestehenden
+Datenbanken Lizenzberechtigungen und Inventarrechte migrieren, eine Sicherung
+erstellen und Anwendung sowie alle weiteren Schreiber stoppen; danach einmalig:
+
+```powershell
+php bin\migrate-license-expiry-reminders.php --wartungsmodus-bestaetigt
+```
+
+Die additive Migration erstellt die Reminder- und Empfängertabellen und
+verweigert Wiederholung. Nach einem Fehler den Tabellenzustand prüfen.
 
 ### Lizenzmetadaten-Erstimport
 
@@ -307,6 +365,21 @@ einschließlich Protokollierung gemeinsam übernommen oder zurückgerollt.
 Die Vorschau ist 30 Minuten gültig. Je Datei sind höchstens 512 KiB und 250
 Datensätze zulässig. Keine Lizenzschlüssel in die Dateien aufnehmen.
 
+Neue Datenbanken enthalten je eine optionale, eindeutige und
+groß-/kleinschreibungssensitive Import-ID für Produkte und Lizenzbestände.
+Bei bestehenden Datenbanken vor dem Erstimport Sicherung und Wartungsmodus
+sicherstellen und danach einmalig ausführen:
+
+```powershell
+php bin\migrate-license-import-ids.php --wartungsmodus-bestaetigt
+```
+
+Die Migration ergänzt nullable Spalten und eindeutige Indizes; vorhandene
+Datensätze bleiben unverändert und erhalten keine automatisch erfundenen IDs.
+Die IDs aus den beiden Importdateien werden dauerhaft gespeichert und stehen
+für spätere Schlüsselpakete bereit. Nach Fehlern oder bei bereits teilweise
+ausgeführter Migration das Schema prüfen, bevor erneut migriert wird.
+
 Die erste Datei enthält aktive Produkte:
 ```csv
 import_id;name;publisher
@@ -318,11 +391,10 @@ Die zweite Datei referenziert die Produkt-Import-ID:
 import_id;product_import_id;license_model;purchased_quantity;supplier;purchase_date;purchase_price;contract_reference;status;valid_from;expires_on;renewal_cycle
 l1;p1;device;10;;;;;active;2026-01-01;2026-12-31;annual
 ```
-Import-IDs sind je Datei eindeutig, 1 bis 64 Zeichen lang und bestehen aus
-Buchstaben, Ziffern, Punkt, Unterstrich oder Bindestrich; das erste Zeichen
-muss ein Buchstabe oder eine Ziffer sein. Die Import-IDs dienen nur der
-Verknüpfung während dieses Imports und werden
-nicht als dauerhafte Kennungen gespeichert. Lizenzmodelle sind `device`,
+Import-IDs werden dauerhaft gespeichert und sind je Datei eindeutig, 1 bis 64
+Zeichen lang. Erlaubt sind Buchstaben, Ziffern, Punkt, Unterstrich und
+Bindestrich; das erste Zeichen muss ein Buchstabe oder eine Ziffer sein.
+Lizenzmodelle sind `device`,
 `installation`, `user`, `concurrent` oder `site`; bei `site` bleibt die
 Platzzahl leer, sonst ist sie eine positive ganze Zahl. Status ist `active`
 oder `disabled`. Lieferant, Kaufdatum, Kaufpreis und Vertragsreferenz sind
@@ -449,10 +521,12 @@ freigegebene Lösung für echte Schlüssel oder einen Hostingbetrieb.
 
 Schlüssel werden mit AES-256-GCM verschlüsselt; der Authentifizierungskontext
 bindet sie an ihren Datensatz und Lizenzbestand. Der Schlüsselwert liegt in der
-Datenbank nur als Chiffretext mit Versionsnummer. Lizenzmanager dürfen Schlüssel hinzufügen und
-widerrufen; Klartext wird separat nur mit Schlüsselanzeigerecht, Inventar-
-Leserecht und abgeschlossener 2FA über eine nicht zwischenspeicherbare
-Textantwort ausgegeben. Erfolgreiche Anzeige, Speicherung und Widerruf werden
+Datenbank nur als Chiffretext mit Versionsnummer. Lizenzmanager dürfen Schlüssel
+hinzufügen und widerrufen; Klartext wird separat nur mit Schlüsselanzeigerecht,
+Inventar-Leserecht und abgeschlossener 2FA über eine nicht zwischenspeicherbare
+Textantwort ausgegeben. Die exakte Schlüsselsuche benötigt dieselben Rechte,
+sendet den Suchwert per POST und zeigt nur die zugehörigen Lizenzbestände, nie
+den Schlüssel selbst. Erfolgreiche Anzeige, Speicherung und Widerruf werden
 ohne Schlüsselwerte protokolliert. Widerruf löscht den Datensatz nicht.
 
 Vor der Bereitstellung der erweiterten Gerätefelder bestehende Daten sichern
@@ -539,6 +613,7 @@ Anschluss:
 ```powershell
 php tests\inventory.php
 php tests\users.php
+php tests\tickets.php
 php tests\setup.php
 php tests\totp.php
 php tests\license-secrets.php
@@ -557,7 +632,9 @@ verschlüsselte Speicherung, berechtigte Klartextanzeige, Widerruf, Suche,
 Laufzeitverlauf, Berechtigungen und Archivierung in einer Transaktion. Es
 benötigt die ausgeführten Lizenzberechtigungs-, Katalog- und
 Schlüsseltabellenmigrationen. Bei vorhandener Zuordnungstabelle prüft es auch
-die Gerätesuche.
+die Gerätesuche. Der isolierte HTTP-Test prüft außerdem exakte
+Lizenzschlüsselsuche, deren Rechte- und 2FA-Sperren sowie den protokollierten,
+2FA-geschützten CSV-Export.
 Die Tests `tests\license-device-assignments.php` und
 `tests\license-device-race.php` benötigen ein initialisiertes Schema und die
 separat bereitgestellte Testdatenbank wie unten beschrieben. Sie prüfen
@@ -566,6 +643,27 @@ legt kurzzeitig eigene synthetische Daten an und entfernt sie anschließend.
 `tests\license-user-assignments.php` prüft Benutzerzuordnungen transaktional;
 `php tests\license-device-race.php --user` prüft parallele Benutzerzuordnungen
 in derselben isolierten Testdatenbank.
+Der interne Ticketbereich setzt die additive Ticketmigration und die explizite
+Vergabe des Ticketrechts voraus. Für bestehende Datenbanken nach Backup und
+Stilllegen aller Schreiber `php bin\migrate-ticket-module.php
+--wartungsmodus-bestaetigt` ausführen. Bestehende Konten erhalten dabei kein
+Ticketrecht. Die Migration wurde in der lokalen Entwicklungsdatenbank
+`itdoku_dev` ausgeführt, nicht auf dem Hosting oder in einer Produktivdatenbank.
+Die Vorbereitung der IT-Dokumentation ergänzt getrennte Rechte zum Bearbeiten
+und zum Lesen eingeschränkter Dokumente sowie die feste Zielgruppe „IT“.
+Bestehende Konten erhalten weder neue Rechte noch Gruppenmitgliedschaften.
+Nach Backup und Stilllegen aller Schreiber
+`php bin\migrate-documentation-access.php --wartungsmodus-bestaetigt`
+ausführen. Danach ergänzt
+`php bin\migrate-documentation-module.php --wartungsmodus-bestaetigt` die
+Dokument-, Versions- und Zielgruppenverknüpfungstabellen. Beide Migrationen
+wurden in `itdoku_dev` ausgeführt, nicht auf dem Hosting oder in einer
+Produktivdatenbank. Die Modulmigration ist nicht transaktional. Die bestehende
+Dokumententabelle enthält bereits den Archivzeitpunkt; für die reversible
+Dokumentarchivierung ist keine zusätzliche Migration erforderlich.
+Die Dokumentansichten, Markdown-Verwaltung, geschützte Versionshistorie,
+Prüfhinweise, Suche/Filter sowie Archivierung und Wiederherstellung sind
+implementiert. Beziehungen, PDF-Ausgabe und endgültige Löschung bleiben offen.
 Der Inventarnummerntest prüft die vorbereiteten Format- und Vergaberegeln
 unabhängig von der Datenbank.
 Zusätzliche Datenbanktests in `tests\two-factor.php` und `tests\audit.php`
@@ -577,6 +675,18 @@ Schema initialisiert und die Audit-Migration ausgeführt sein. Die Audit-Kette
 ist an den Anwendungsschlüssel der jeweiligen Projektkopie gebunden; DB-Tests
 müssen mit der Kopie ausgeführt werden, deren Schlüssel die vorhandenen
 Protokolle signiert hat.
+`tests\tickets-database.php` verwendet dieselbe isolierte Testdatenbank und
+prüft Ticketanlage, Berechtigung, Suche/Filter, Status-/Zuständigkeitsänderung,
+Wiedereröffnung abgeschlossener Tickets, Notizen sowie den Schreibschutz
+archivierter Tickets. Es benötigt die
+Ticketmigration; alle Testdaten werden transaktional zurückgerollt. Aufruf:
+`php tests\tickets-database.php`.
+`tests\documentation.php` prüft die Eingabevalidierung ohne Datenbank;
+`tests\documentation-database.php` prüft Berechtigungsgrenzen, Versionshistorie,
+Wiederherstellung, Archivierung und erneute Aktivierung, 14-Tage-Prüfhinweise
+und die Bestätigung durch die verantwortliche Person in derselben isolierten
+Testdatenbank. Der DB-Test benötigt beide Dokumentationsmigrationen und rollt
+alle Testdaten zurück.
 Das aktuelle Schema enthält Tabellen für die Nummernhistorie. Bei bestehenden
 Datenbanken vor der Migration ein Backup erstellen und die Anwendung sowie alle
 anderen Datenbankschreiber stoppen. Anschließend ergänzt

@@ -9,12 +9,79 @@ CREATE TABLE app_users (
     can_edit_inventory BOOLEAN NOT NULL DEFAULT FALSE,
     can_manage_licenses BOOLEAN NOT NULL DEFAULT FALSE,
     can_view_license_keys BOOLEAN NOT NULL DEFAULT FALSE,
+    can_manage_tickets BOOLEAN NOT NULL DEFAULT FALSE,
+    can_manage_documentation BOOLEAN NOT NULL DEFAULT FALSE,
+    can_read_restricted_documents BOOLEAN NOT NULL DEFAULT FALSE,
     two_factor_profile ENUM('it_team', 'read_only') NOT NULL DEFAULT 'it_team',
     totp_secret TEXT NULL,
     totp_last_counter BIGINT NULL,
     totp_enrollment_required BOOLEAN NOT NULL DEFAULT FALSE,
     auth_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
     active BOOLEAN NOT NULL DEFAULT TRUE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE documentation_groups (
+    group_key VARCHAR(30) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    label VARCHAR(60) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO documentation_groups (group_key, label) VALUES ('it', 'IT');
+
+CREATE TABLE documentation_group_members (
+    group_key VARCHAR(30) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (group_key, user_id),
+    INDEX ix_documentation_group_members_user (user_id),
+    CONSTRAINT fk_documentation_group_members_group
+        FOREIGN KEY (group_key) REFERENCES documentation_groups(group_key) ON DELETE CASCADE,
+    CONSTRAINT fk_documentation_group_members_user
+        FOREIGN KEY (user_id) REFERENCES app_users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE documents (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    document_type ENUM('work_instruction', 'service_overview', 'infrastructure_overview') NOT NULL,
+    title VARCHAR(180) NOT NULL,
+    is_restricted BOOLEAN NOT NULL DEFAULT FALSE,
+    responsible_id BIGINT UNSIGNED NOT NULL,
+    next_review_on DATE NOT NULL,
+    created_by BIGINT UNSIGNED NULL,
+    current_version INT UNSIGNED NOT NULL DEFAULT 1,
+    archived_at DATETIME(6) NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    INDEX ix_documents_review (archived_at, next_review_on),
+    INDEX ix_documents_type (document_type, archived_at),
+    CONSTRAINT fk_documents_responsible FOREIGN KEY (responsible_id) REFERENCES app_users(id),
+    CONSTRAINT fk_documents_creator FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE document_versions (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    document_id BIGINT UNSIGNED NOT NULL,
+    version_number INT UNSIGNED NOT NULL,
+    title VARCHAR(180) NOT NULL,
+    document_type ENUM('work_instruction', 'service_overview', 'infrastructure_overview') NOT NULL,
+    is_restricted BOOLEAN NOT NULL,
+    responsible_id BIGINT UNSIGNED NULL,
+    next_review_on DATE NOT NULL,
+    markdown_content MEDIUMTEXT NOT NULL,
+    created_by BIGINT UNSIGNED NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    UNIQUE KEY uq_document_versions_number (document_id, version_number),
+    INDEX ix_document_versions_created (document_id, created_at),
+    CONSTRAINT fk_document_versions_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    CONSTRAINT fk_document_versions_responsible FOREIGN KEY (responsible_id) REFERENCES app_users(id) ON DELETE SET NULL,
+    CONSTRAINT fk_document_versions_creator FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE document_target_groups (
+    document_id BIGINT UNSIGNED NOT NULL,
+    group_key VARCHAR(30) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    PRIMARY KEY (document_id, group_key),
+    INDEX ix_document_target_groups_group (group_key, document_id),
+    CONSTRAINT fk_document_target_groups_document FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+    CONSTRAINT fk_document_target_groups_group FOREIGN KEY (group_key) REFERENCES documentation_groups(group_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE two_factor_profiles (
@@ -117,17 +184,20 @@ CREATE TABLE inventory_room_aliases (
 
 CREATE TABLE software_products (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    import_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     name VARCHAR(150) NOT NULL,
     publisher VARCHAR(150) NOT NULL DEFAULT '',
     notes TEXT NOT NULL,
     active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_software_product_import_id (import_id),
     UNIQUE KEY uq_software_product_identity (name, publisher)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE license_pools (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    import_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     product_id BIGINT UNSIGNED NOT NULL,
     license_model ENUM('device', 'installation', 'user', 'concurrent', 'site') NOT NULL,
     purchased_quantity INT UNSIGNED NULL,
@@ -141,6 +211,7 @@ CREATE TABLE license_pools (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX ix_license_pools_product (product_id),
     INDEX ix_license_pools_status (status),
+    UNIQUE KEY uq_license_pool_import_id (import_id),
     CONSTRAINT fk_license_pools_product FOREIGN KEY (product_id) REFERENCES software_products(id),
     CONSTRAINT ck_license_pools_quantity CHECK (
         (license_model = 'site' AND purchased_quantity IS NULL)
@@ -160,6 +231,24 @@ CREATE TABLE license_periods (
     INDEX ix_license_period_expiry (expires_on),
     CONSTRAINT fk_license_period_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
     CONSTRAINT ck_license_period_dates CHECK (expires_on IS NULL OR expires_on >= valid_from)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_expiry_reminders (
+    license_pool_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    lead_days SMALLINT UNSIGNED NOT NULL,
+    updated_by BIGINT UNSIGNED NOT NULL,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    CONSTRAINT fk_license_expiry_reminder_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id),
+    CONSTRAINT fk_license_expiry_reminder_user FOREIGN KEY (updated_by) REFERENCES app_users(id),
+    CONSTRAINT ck_license_expiry_reminder_days CHECK (lead_days <= 9999)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE license_expiry_reminder_recipients (
+    license_pool_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (license_pool_id, user_id),
+    CONSTRAINT fk_license_expiry_recipient_reminder FOREIGN KEY (license_pool_id) REFERENCES license_expiry_reminders(license_pool_id),
+    CONSTRAINT fk_license_expiry_recipient_user FOREIGN KEY (user_id) REFERENCES app_users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE license_concurrent_usage (
@@ -356,3 +445,48 @@ CREATE TABLE handovers (
         AND (returned_on IS NULL OR returned_on >= handed_over_on)
     )
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE tickets (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    device_id BIGINT UNSIGNED NOT NULL,
+    created_by BIGINT UNSIGNED NULL,
+    assigned_to BIGINT UNSIGNED NULL,
+    inventory_number_snapshot VARCHAR(100) NOT NULL,
+    subject VARCHAR(150) NOT NULL,
+    category VARCHAR(30) NOT NULL,
+    description TEXT NOT NULL,
+    priority ENUM('normal', 'urgent') NOT NULL DEFAULT 'normal',
+    status ENUM('new', 'in_progress', 'waiting', 'resolved', 'deactivated', 'archived') NOT NULL DEFAULT 'new',
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    INDEX ix_tickets_status_updated (status, updated_at),
+    INDEX ix_tickets_device (device_id, status),
+    INDEX ix_tickets_assignee (assigned_to, status),
+    CONSTRAINT fk_tickets_device FOREIGN KEY (device_id) REFERENCES devices(id),
+    CONSTRAINT fk_tickets_creator FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL,
+    CONSTRAINT fk_tickets_assignee FOREIGN KEY (assigned_to) REFERENCES app_users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE ticket_messages (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    ticket_id BIGINT UNSIGNED NOT NULL,
+    author_id BIGINT UNSIGNED NULL,
+    body TEXT NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    INDEX ix_ticket_messages_ticket (ticket_id, id),
+    CONSTRAINT fk_ticket_messages_ticket FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE,
+    CONSTRAINT fk_ticket_messages_author FOREIGN KEY (author_id) REFERENCES app_users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE ticket_categories (
+    category_key VARCHAR(30) NOT NULL PRIMARY KEY,
+    label VARCHAR(60) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    INDEX ix_ticket_categories_active_label (active, label)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+INSERT INTO ticket_categories (category_key, label) VALUES
+    ('device', 'Gerät/Zubehör'),
+    ('software', 'Software'),
+    ('network', 'Netzwerk'),
+    ('access', 'Zugang');

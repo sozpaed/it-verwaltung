@@ -765,8 +765,48 @@ try {
 httpExpect($status === 303 && (int) $db->query('SELECT COUNT(*) FROM software_products')->fetchColumn() === 1
     && (int) $db->query('SELECT COUNT(*) FROM license_pools')->fetchColumn() === 1
     && (int) $db->query('SELECT COUNT(*) FROM license_periods')->fetchColumn() === 1
+    && $db->query("SELECT import_id FROM software_products WHERE name = 'Importprodukt'")->fetchColumn() === 'p1'
+    && $db->query("SELECT import_id FROM license_pools WHERE license_model = 'device'")->fetchColumn() === 'l1'
     && (int) $db->query("SELECT COUNT(*) FROM audit_events WHERE event_type = 'license_metadata_imported'")->fetchColumn() === 1,
-    'Lizenz-Erstimport oder Audit-Protokoll fehlgeschlagen.');
+    'Lizenz-Erstimport, stabile IDs oder Audit-Protokoll fehlgeschlagen.');
+$query = $db->prepare("SELECT id FROM license_pools WHERE import_id = 'l1'");
+$query->execute();
+$reminderPoolId = (int) $query->fetchColumn();
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_license_expiry_reminder',
+    'pool_id' => (string) $reminderPoolId, 'lead_days' => '30', 'recipient_ids' => [(string) $adminId],
+]);
+httpExpect($status === 303, 'Lizenzablaufhinweis konnte nicht gespeichert werden.');
+$dashboard = '';
+[$status, $dashboard] = testRequest('/', $cookie);
+httpExpect($status === 200 && str_contains($dashboard, 'Lizenzablaufhinweise')
+    && str_contains($dashboard, 'Abgelaufen am 2025-12-31'),
+    'Empfänger sieht den abgelaufenen Lizenzhinweis im Dashboard nicht.');
+[$status, $otherDashboard] = testRequest('/', $otherCookie);
+httpExpect($status === 200 && !str_contains($otherDashboard, 'Lizenzablaufhinweise'),
+    'Nicht ausgewähltes Konto sieht den Lizenzablaufhinweis.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'save_license_expiry_reminder',
+    'pool_id' => (string) $reminderPoolId, 'lead_days' => '30', 'recipient_ids' => ['999999999'],
+]);
+httpExpect($status === 400 && (int) $db->query(
+    'SELECT COUNT(*) FROM license_expiry_reminder_recipients WHERE license_pool_id = ' . $reminderPoolId
+)->fetchColumn() === 1, 'Ungültiger Empfänger wurde akzeptiert oder bestehende Auswahl geändert.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'clear_license_expiry_reminder',
+    'pool_id' => (string) $reminderPoolId,
+]);
+httpExpect($status === 400, 'Ablaufhinweis konnte ohne ausdrückliche Bestätigung entfernt werden.');
+[$status] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'clear_license_expiry_reminder',
+    'pool_id' => (string) $reminderPoolId, 'confirm_clear_reminder' => '1',
+]);
+httpExpect($status === 303, 'Ablaufhinweis konnte nicht entfernt werden.');
+[$status, $dashboard] = testRequest('/', $cookie);
+httpExpect($status === 200 && !str_contains($dashboard, 'Lizenzablaufhinweise')
+    && (int) $db->query(
+        "SELECT COUNT(*) FROM audit_events WHERE event_type IN ('license_expiry_reminder_saved', 'license_expiry_reminder_cleared')"
+    )->fetchColumn() === 2, 'Entfernter Ablaufhinweis wird angezeigt oder nicht protokolliert.');
 [$status] = testLicenseUpload($cookie, testCsrf($adminPage), $productsImport, $poolsImport);
 httpExpect($status === 400 && (int) $db->query('SELECT COUNT(*) FROM license_pools')->fetchColumn() === 1,
     'Wiederholter Erstimport wurde zugelassen.');
@@ -819,11 +859,37 @@ httpExpect($status === 303, 'Schlüsselanzeigerecht konnte nicht entzogen werden
     'csrf' => testCsrf($licensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
 ]);
 httpExpect($status === 403 && !str_contains($body, $testLicenseKey), 'Schlüsselanzeige ohne separates Anzeigerecht erlaubt.');
+[$status, $body] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'search_license_key', 'license_key' => $testLicenseKey,
+]);
+httpExpect($status === 403 && !str_contains($body, $testLicenseKey),
+    'Exakte Schlüsselsuche ohne separates Anzeigerecht erlaubt.');
 [$status] = testRequest('/?konten=1', $cookie, [
     'csrf' => testCsrf($adminPage), 'action' => 'set_license_permissions',
     'account_id' => (string) $adminId, 'can_manage_licenses' => '1', 'can_view_license_keys' => '1',
 ]);
 httpExpect($status === 303, 'Schlüsselanzeigerecht konnte nicht wiederhergestellt werden.');
+[$status, $body, $headers] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'search_license_key', 'license_key' => $testLicenseKey,
+]);
+$searchLocation = implode("\n", $headers);
+httpExpect($status === 303 && str_contains($searchLocation, 'Location: /?lizenzen=1&schluesselsuche=1')
+    && !str_contains($body . $searchLocation, $testLicenseKey),
+    'Exakte Schlüsselsuche speicherte oder zeigte den Suchwert in der Antwort.');
+[$status, $keySearchPage] = testRequest('/?lizenzen=1&schluesselsuche=1', $cookie);
+httpExpect($status === 200 && str_contains($keySearchPage, 'Ergebnis der exakten Schlüsselsuche')
+    && str_contains($keySearchPage, $licenseProductName) && !str_contains($keySearchPage, $testLicenseKey),
+    'Exakte Schlüsselsuche zeigte keinen passenden Lizenzbestand oder legte den Schlüssel offen.');
+[$status, $body, $headers] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($keySearchPage), 'action' => 'search_license_key',
+    'license_key' => substr($testLicenseKey, 0, -1),
+]);
+httpExpect($status === 303 && !str_contains($body . implode("\n", $headers), $testLicenseKey),
+    'Schlüsselsuche für einen unvollständigen Schlüssel wurde nicht sicher beendet.');
+[$status, $keySearchPage] = testRequest('/?lizenzen=1&schluesselsuche=1', $cookie);
+httpExpect($status === 200 && str_contains($keySearchPage, 'Kein aktiver Treffer gefunden.')
+    && !str_contains($keySearchPage, $testLicenseKey),
+    'Schlüsselsuche akzeptierte einen Teiltreffer statt exakter Übereinstimmung.');
 [$status] = testRequest('/?konten=1', $cookie, [
     'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
     'account_id' => (string) $adminId,
@@ -868,6 +934,13 @@ httpExpect($status === 303, 'Testschlüssel konnte nicht über HTTP widerrufen w
     'csrf' => testCsrf($licensePage), 'action' => 'show_license_key', 'key_id' => $licenseKeyId,
 ]);
 httpExpect($status === 400 && !str_contains($body, $testLicenseKey), 'Widerrufener Schlüssel blieb anzeigbar.');
+[$status, $body, $headers] = testRequest('/?lizenzen=1', $cookie, [
+    'csrf' => testCsrf($licensePage), 'action' => 'search_license_key', 'license_key' => $testLicenseKey,
+]);
+httpExpect($status === 303, 'Exakte Suche eines widerrufenen Schlüssels wurde nicht abgeschlossen.');
+[$status, $keySearchPage] = testRequest('/?lizenzen=1&schluesselsuche=1', $cookie);
+httpExpect($status === 200 && str_contains($keySearchPage, 'Kein aktiver Treffer gefunden.'),
+    'Widerrufener Schlüssel wurde über die exakte Suche gefunden.');
 $query = $db->prepare(
     "SELECT event_type, details FROM audit_events
      WHERE entity_type = 'license_key' AND entity_id = ? ORDER BY sequence"
@@ -1035,13 +1108,35 @@ httpExpect($status === 303, 'Inventar-Leserecht konnte nach dem Lizenztest nicht
     . '&modell=user&belegung=assigned', $otherCookie);
 httpExpect($status === 200 && str_contains($assignedUserPage, '1 zugeordnet'),
     'Zugeordnete Benutzerlizenz wurde nicht gefunden.');
-[$status, $csv, $csvHeaders] = testRequest('/?lizenzen=1&lizenzexport=1&suche=' . rawurlencode($userName)
+$exportEventsBefore = (int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'license_metadata_exported'"
+)->fetchColumn();
+[$status] = testRequest('/?lizenzen=1&lizenzexport=1&suche=' . rawurlencode($userName)
     . '&modell=user&belegung=assigned', $otherCookie);
+httpExpect($status === 403, 'Lizenzexport ohne abgeschlossene 2FA erlaubt.');
+httpExpect((int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'license_metadata_exported'"
+)->fetchColumn() === $exportEventsBefore, 'Abgewiesener Lizenzexport wurde als erfolgreich protokolliert.');
+[$status, $body, $headers] = testRequest('/?lizenzen=1', $otherCookie, [
+    'csrf' => testCsrf($assignedUserPage), 'action' => 'search_license_key', 'license_key' => $testLicenseKey,
+]);
+httpExpect($status === 403 && !str_contains($body . implode("\n", $headers), $testLicenseKey),
+    'Exakte Schlüsselsuche ohne abgeschlossene 2FA erlaubt.');
+[$status, $csv, $csvHeaders] = testRequest('/?lizenzen=1&lizenzexport=1&suche=' . rawurlencode($userName)
+    . '&modell=user&belegung=assigned', $cookie);
 httpExpect($status === 200 && str_contains(implode("\n", $csvHeaders), 'Content-Type: text/csv; charset=UTF-8')
     && str_contains($csv, $licenseProductName) && !str_contains($csv, $userName)
     && !str_contains($csv, $testLicenseKey) && str_contains($csv, ';user;')
     && !str_contains($csv, ';device;'), 'Gefilterter CSV-Export ist fehlerhaft oder enthält geschützte Daten.');
-[$status] = testRequest('/?lizenzen=1&lizenzexport=1&modell=ungueltig', $otherCookie);
+$exportEvent = $db->query(
+    "SELECT actor_id, details FROM audit_events WHERE event_type = 'license_metadata_exported' ORDER BY sequence DESC LIMIT 1"
+)->fetch();
+httpExpect((int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'license_metadata_exported'"
+)->fetchColumn() === $exportEventsBefore + 1
+    && (int) $exportEvent['actor_id'] === $adminId && $exportEvent['details'] === '[]',
+    'Erfolgreicher Lizenzexport wurde nicht minimal und korrekt protokolliert.');
+[$status] = testRequest('/?lizenzen=1&lizenzexport=1&modell=ungueltig', $cookie);
 httpExpect($status === 400, 'Lizenzexport akzeptierte einen ungültigen Filter.');
 $db->exec('RENAME TABLE license_device_assignments TO test_hidden_license_device_assignments');
 try {

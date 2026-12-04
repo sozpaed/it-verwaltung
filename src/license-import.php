@@ -148,6 +148,9 @@ function importInitialLicenseMetadata(PDO $database, int $actorId, string $produ
 {
     $data = validateLicenseImport($productsCsv, $poolsCsv);
     requireLicenseManager($database, $actorId);
+    if (!licenseImportIdsAvailable($database)) {
+        throw new RuntimeException('Die Migration für stabile Lizenz-Import-IDs muss zuerst ausgeführt werden.');
+    }
     validateLicenseImportProductIdentities($database, $data['products']);
     if ($database->inTransaction()) {
         throw new LogicException('Lizenz-Erstimport benötigt eine eigene Transaktion.');
@@ -160,12 +163,17 @@ function importInitialLicenseMetadata(PDO $database, int $actorId, string $produ
         }
         $productIds = [];
         foreach ($data['products'] as $product) {
-            $productIds[$product['import_id']] = saveLicenseProduct($database, [
+            $productId = saveLicenseProduct($database, [
                 'product_name' => $product['name'], 'publisher' => $product['publisher'], 'active' => '1',
             ], $actorId);
+            $database->prepare('UPDATE software_products SET import_id = ? WHERE id = ?')
+                ->execute([$product['import_id'], $productId]);
+            $productIds[$product['import_id']] = $productId;
         }
         foreach ($data['pools'] as $pool) {
             $poolId = saveLicensePool($database, ['product_id' => (string) $productIds[$pool['product_import_id']]] + $pool, $actorId);
+            $database->prepare('UPDATE license_pools SET import_id = ? WHERE id = ?')
+                ->execute([$pool['import_id'], $poolId]);
             if ($pool['valid_from'] !== '' || $pool['expires_on'] !== '' || $pool['renewal_cycle'] !== '') {
                 appendLicensePeriod($database, $actorId, $poolId, $pool);
             }

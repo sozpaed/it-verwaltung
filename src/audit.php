@@ -49,6 +49,22 @@ const AUDIT_EVENT_TYPES = [
     'license_concurrent_updated',
     'license_concurrent_cleared',
     'license_metadata_imported',
+    'license_metadata_exported',
+    'license_expiry_reminder_saved',
+    'license_expiry_reminder_cleared',
+    'ticket_created',
+    'ticket_updated',
+    'ticket_note_added',
+    'ticket_category_created',
+    'ticket_category_updated',
+    'documentation_created',
+    'documentation_updated',
+    'documentation_archived',
+    'documentation_unarchived',
+    'documentation_version_restored',
+    'documentation_review_confirmed',
+    'documentation_read',
+    'documentation_version_read',
 ];
 
 function auditKey(): string
