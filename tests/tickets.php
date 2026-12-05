@@ -41,6 +41,7 @@ expectTicketFilter($filters === [
     'priority' => 'urgent',
     'assignee_id' => 12,
     'device_id' => 34,
+    'exact_id' => null,
     'created_from' => '2026-12-01',
     'created_to' => '2026-12-04',
     'page' => 2,
@@ -75,6 +76,12 @@ expectTicketFilter($editQuery['ticket_suche'] === 'T-12' && $editQuery['ticket_p
     && $editQuery['ticket_edit'] === '42',
     'Die Ticketbearbeitung hat Suchkriterien, Seite oder Ticketnummer nicht beibehalten.');
 expectTicketFilterException(fn () => ticketPageUrl($filters, 2, 0));
+$exactFilters = ticketFilterValues(['ticket_exact' => '42'], ['device'], []);
+[$exactWhere, $exactParameters] = ticketWhere($exactFilters);
+parse_str((string) parse_url(ticketPageUrl($exactFilters, 1, 42), PHP_URL_QUERY), $exactQuery);
+expectTicketFilter($exactWhere === ' WHERE t.id = ?' && $exactParameters === [42]
+    && $exactQuery['ticket_exact'] === '42' && $exactQuery['ticket_edit'] === '42',
+    'Die direkte Ticketverknüpfung filtert nicht exakt nach der Ticketnummer.');
 
 foreach ([
     ['ticket_status' => 'unknown'],
@@ -82,6 +89,7 @@ foreach ([
     ['ticket_priority' => 'critical'],
     ['ticket_assignee' => '999'],
     ['ticket_device' => 'invalid'],
+    ['ticket_exact' => 'invalid'],
     ['ticket_created_from' => '2026-12-05', 'ticket_created_to' => '2026-12-04'],
     ['ticket_created_from' => '2026-02-30'],
 ] as $invalid) {

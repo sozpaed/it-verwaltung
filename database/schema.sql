@@ -84,6 +84,16 @@ CREATE TABLE document_target_groups (
     CONSTRAINT fk_document_target_groups_group FOREIGN KEY (group_key) REFERENCES documentation_groups(group_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE document_relations (
+    document_low_id BIGINT UNSIGNED NOT NULL,
+    document_high_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (document_low_id, document_high_id),
+    INDEX ix_document_relations_high (document_high_id, document_low_id),
+    CONSTRAINT ck_document_relations_order CHECK (document_low_id < document_high_id),
+    CONSTRAINT fk_document_relations_low FOREIGN KEY (document_low_id) REFERENCES documents(id),
+    CONSTRAINT fk_document_relations_high FOREIGN KEY (document_high_id) REFERENCES documents(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE two_factor_profiles (
     profile ENUM('it_team', 'read_only') NOT NULL PRIMARY KEY,
     required BOOLEAN NOT NULL DEFAULT FALSE
@@ -195,6 +205,15 @@ CREATE TABLE software_products (
     UNIQUE KEY uq_software_product_identity (name, publisher)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE document_software_product_links (
+    document_id BIGINT UNSIGNED NOT NULL,
+    software_product_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (document_id, software_product_id),
+    INDEX ix_document_software_product_links_product (software_product_id, document_id),
+    CONSTRAINT fk_document_software_product_links_document FOREIGN KEY (document_id) REFERENCES documents(id),
+    CONSTRAINT fk_document_software_product_links_product FOREIGN KEY (software_product_id) REFERENCES software_products(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE license_pools (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     import_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
@@ -218,6 +237,15 @@ CREATE TABLE license_pools (
         OR (license_model <> 'site' AND purchased_quantity IS NOT NULL AND purchased_quantity > 0)
     ),
     CONSTRAINT ck_license_pools_price CHECK (purchase_price IS NULL OR purchase_price >= 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE document_license_pool_links (
+    document_id BIGINT UNSIGNED NOT NULL,
+    license_pool_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (document_id, license_pool_id),
+    INDEX ix_document_license_pool_links_pool (license_pool_id, document_id),
+    CONSTRAINT fk_document_license_pool_links_document FOREIGN KEY (document_id) REFERENCES documents(id),
+    CONSTRAINT fk_document_license_pool_links_pool FOREIGN KEY (license_pool_id) REFERENCES license_pools(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE license_periods (
@@ -318,6 +346,15 @@ CREATE TABLE devices (
     CONSTRAINT ck_devices_inventory_batch CHECK (
         inventory_batch IS NULL OR inventory_batch REGEXP '^(0[1-9]|[1-9][0-9])$'
     )
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE document_device_links (
+    document_id BIGINT UNSIGNED NOT NULL,
+    device_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (document_id, device_id),
+    INDEX ix_document_device_links_device (device_id, document_id),
+    CONSTRAINT fk_document_device_links_document FOREIGN KEY (document_id) REFERENCES documents(id),
+    CONSTRAINT fk_document_device_links_device FOREIGN KEY (device_id) REFERENCES devices(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE license_device_assignments (
@@ -465,6 +502,15 @@ CREATE TABLE tickets (
     CONSTRAINT fk_tickets_device FOREIGN KEY (device_id) REFERENCES devices(id),
     CONSTRAINT fk_tickets_creator FOREIGN KEY (created_by) REFERENCES app_users(id) ON DELETE SET NULL,
     CONSTRAINT fk_tickets_assignee FOREIGN KEY (assigned_to) REFERENCES app_users(id) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE document_ticket_links (
+    document_id BIGINT UNSIGNED NOT NULL,
+    ticket_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (document_id, ticket_id),
+    INDEX ix_document_ticket_links_ticket (ticket_id, document_id),
+    CONSTRAINT fk_document_ticket_links_document FOREIGN KEY (document_id) REFERENCES documents(id),
+    CONSTRAINT fk_document_ticket_links_ticket FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE ticket_messages (

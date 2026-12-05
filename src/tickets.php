@@ -247,6 +247,7 @@ function ticketFilterValues(array $input, array $categoryKeys, array $assigneeId
     $priority = field($input, 'ticket_priority', 10, false);
     $assigneeId = settingId($input['ticket_assignee'] ?? null);
     $deviceId = settingId($input['ticket_device'] ?? null);
+    $exactId = settingId($input['ticket_exact'] ?? null);
     $createdFrom = dateField($input, 'ticket_created_from', false);
     $createdTo = dateField($input, 'ticket_created_to', false);
     $pageText = field($input, 'ticket_page', 6, false);
@@ -274,6 +275,7 @@ function ticketFilterValues(array $input, array $categoryKeys, array $assigneeId
         'priority' => $priority,
         'assignee_id' => $assigneeId,
         'device_id' => $deviceId,
+        'exact_id' => $exactId,
         'created_from' => $createdFrom,
         'created_to' => $createdTo,
         'page' => $pageText === '' ? 1 : (int) $pageText,
@@ -297,6 +299,7 @@ function ticketWhere(array $filters): array
         'priority' => 't.priority',
         'assignee_id' => 't.assigned_to',
         'device_id' => 't.device_id',
+        'exact_id' => 't.id',
     ] as $filter => $column) {
         if (($filters[$filter] ?? '') !== '') {
             $conditions[] = $column . ' = ?';
@@ -400,6 +403,7 @@ function ticketPageUrl(array $filters, int $page, ?int $editTicketId = null): st
         'priority' => 'ticket_priority',
         'assignee_id' => 'ticket_assignee',
         'device_id' => 'ticket_device',
+        'exact_id' => 'ticket_exact',
         'created_from' => 'ticket_created_from',
         'created_to' => 'ticket_created_to',
     ] as $filter => $name) {

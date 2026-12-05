@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/totp.php';
 require_once dirname(__DIR__) . '/src/inventory.php';
+require_once dirname(__DIR__) . '/src/documentation.php';
 
 $configPath = getenv('ITDOKU_2FA_TEST_CONFIG');
 $copyPath = getenv('ITDOKU_2FA_TEST_COPY');
@@ -1087,6 +1088,549 @@ httpExpect($status === 403, 'Lizenzexport ohne Inventar-Leserecht erlaubt.');
 $anonymousCookie = '';
 [$status] = testRequest('/?lizenzen=1&lizenzexport=1', $anonymousCookie);
 httpExpect($status === 403, 'Lizenzexport ohne Anmeldung erlaubt.');
+$db->prepare('UPDATE app_users SET can_manage_documentation = 1, can_read_restricted_documents = 1 WHERE id = ?')
+    ->execute([$adminId]);
+$membership = $db->prepare("INSERT INTO documentation_group_members (group_key, user_id) VALUES ('it', ?)");
+$membership->execute([$adminId]);
+$membership->execute([$otherId]);
+$documentInput = [
+    'title' => 'Drucktest eingeschränkt',
+    'document_type' => 'work_instruction',
+    'is_restricted' => '1',
+    'responsible_id' => (string) $adminId,
+    'next_review_on' => '2030-01-15',
+    'markdown_content' => '<script>Testinhalt</script>',
+];
+$printDocument = documentationCreate($db, $adminId, true, $documentInput);
+$documentInput['title'] = 'Drucktest aktuell';
+$documentInput['is_restricted'] = '0';
+$documentInput['markdown_content'] = 'Aktueller Testinhalt';
+documentationUpdate($db, $printDocument['id'], $adminId, true, $documentInput);
+$printUrl = '/?dokumentation=1&dokument=' . $printDocument['id'] . '&druck=1';
+$printEventsBefore = (int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_print_viewed'"
+)->fetchColumn();
+[$status] = testRequest($printUrl, $anonymousCookie);
+httpExpect($status === 403, 'Druckansicht ohne Anmeldung erlaubt.');
+[$status] = testRequest($printUrl, $otherCookie);
+httpExpect($status === 403, 'Druckansicht ohne abgeschlossene 2FA erlaubt.');
+$db->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")->execute([$adminId]);
+[$status] = testRequest($printUrl, $cookie);
+httpExpect($status === 403, 'Druckansicht ohne IT-Gruppenmitgliedschaft erlaubt.');
+$membership->execute([$adminId]);
+$db->prepare('UPDATE app_users SET can_read_restricted_documents = 0 WHERE id = ?')->execute([$adminId]);
+[$status] = testRequest($printUrl . '&version=1', $cookie);
+httpExpect($status === 404, 'Druckansicht einer eingeschränkten Fassung ohne Leserecht erlaubt.');
+$db->prepare('UPDATE app_users SET can_read_restricted_documents = 1 WHERE id = ?')->execute([$adminId]);
+httpExpect((int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_print_viewed'"
+)->fetchColumn() === $printEventsBefore, 'Abgewiesene Druckansicht wurde als erfolgreich protokolliert.');
+[$status, $printBody, $printHeaders] = testRequest($printUrl, $cookie);
+httpExpect($status === 200 && str_contains($printBody, 'Drucktest aktuell')
+    && str_contains($printBody, 'Aktueller Testinhalt') && !str_contains($printBody, 'Drucktest eingeschränkt')
+    && str_contains(implode("\n", $printHeaders), 'Cache-Control: no-store'),
+    'Die Druckansicht zeigt nicht ausschließlich die aktuelle Fassung oder ist nicht gegen Caching geschützt.');
+[$status, $printBody] = testRequest($printUrl . '&version=1', $cookie);
+httpExpect($status === 200 && str_contains($printBody, 'Drucktest eingeschränkt')
+    && str_contains($printBody, '&lt;script&gt;Testinhalt&lt;/script&gt;')
+    && !str_contains($printBody, 'Aktueller Testinhalt'),
+    'Die Druckansicht zeigt die frühere Fassung nicht sicher und getrennt an.');
+httpExpect((int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_print_viewed'"
+)->fetchColumn() === $printEventsBefore + 2, 'Druckansichten wurden nicht protokolliert.');
+$documentUrl = '/?dokumentation=1&dokument=' . $printDocument['id'];
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_device',
+    'document_id' => (string) $printDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 303, 'Geräteverknüpfung konnte nicht angelegt werden.');
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, 'Verknüpfte Geräte und Zubehör')
+    && str_contains($documentPage, '/?id=' . $deviceId), 'Geräteverknüpfung fehlt in der Dokumentansicht.');
+[$status, $linkedDevicePage] = testRequest('/?id=' . $deviceId, $cookie);
+httpExpect($status === 200 && str_contains($linkedDevicePage, 'Verknüpfte Dokumente')
+    && str_contains($linkedDevicePage, 'Drucktest aktuell')
+    && str_contains($linkedDevicePage, 'dokument=' . $printDocument['id']),
+    'Die Geräteansicht zeigt das verknüpfte Dokument nicht an.');
+$restrictedDeviceInput = $documentInput;
+$restrictedDeviceInput['title'] = 'Eingeschränktes Gerätedokument';
+$restrictedDeviceInput['is_restricted'] = '1';
+$restrictedDeviceDocument = documentationCreate($db, $adminId, true, $restrictedDeviceInput);
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_device',
+    'document_id' => (string) $restrictedDeviceDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 303, 'Eingeschränktes Dokument konnte nicht verknüpft werden.');
+$deviceReadEvents = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_read'
+     AND entity_type = 'document' AND entity_id = ? AND details LIKE '%device_detail%'"
+);
+$deviceReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+$deviceReadEventsBefore = (int) $deviceReadEvents->fetchColumn();
+[$status, $linkedDevicePage] = testRequest('/?id=' . $deviceId, $cookie);
+$deviceReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+httpExpect($status === 200 && str_contains($linkedDevicePage, 'Eingeschränktes Gerätedokument')
+    && (int) $deviceReadEvents->fetchColumn() === $deviceReadEventsBefore + 1,
+    'Eingeschränktes Gerätedokument wurde nicht angezeigt oder sein Aufruf nicht protokolliert.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventar-Leserecht für den Dokumenttest konnte nicht vergeben werden.');
+[$status, $otherDevicePage] = testRequest('/?id=' . $deviceId, $otherCookie);
+httpExpect($status === 200 && str_contains($otherDevicePage, 'Drucktest aktuell')
+    && !str_contains($otherDevicePage, 'Eingeschränktes Gerätedokument'),
+    'Die Geräteansicht umgeht das Leserecht für eingeschränkte Dokumente.');
+$db->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")->execute([$otherId]);
+[$status, $otherDevicePage] = testRequest('/?id=' . $deviceId, $otherCookie);
+httpExpect($status === 200 && !str_contains($otherDevicePage, 'Verknüpfte Dokumente')
+    && !str_contains($otherDevicePage, 'Drucktest aktuell'),
+    'Die Geräteansicht zeigt Dokumente ohne IT-Gruppenmitgliedschaft.');
+$membership->execute([$otherId]);
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventar-Leserecht für den Dokumenttest konnte nicht entzogen werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'archive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Verknüpftes Dokument konnte nicht archiviert werden.');
+[$status, $linkedDevicePage] = testRequest('/?id=' . $deviceId, $cookie);
+httpExpect($status === 200 && str_contains($linkedDevicePage, 'Drucktest aktuell')
+    && str_contains($linkedDevicePage, 'Archiviert'), 'Archivierte Dokumentverknüpfung fehlt in der Geräteansicht.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_device',
+    'document_id' => (string) $printDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 400, 'Verknüpfung eines archivierten Dokuments konnte entfernt werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unarchive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Verknüpftes Dokument konnte nicht wiederhergestellt werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_device',
+    'document_id' => (string) $restrictedDeviceDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 303, 'Eingeschränktes Dokument konnte nicht entknüpft werden.');
+[$status, $unprivilegedDocumentPage] = testRequest($documentUrl, $otherCookie);
+httpExpect($status === 200 && !str_contains($unprivilegedDocumentPage, 'Verknüpfte Geräte und Zubehör')
+    && !str_contains($unprivilegedDocumentPage, '/?id=' . $deviceId),
+    'Geräteverknüpfung wurde ohne Inventar-Leserecht angezeigt.');
+[$status] = testRequest($documentUrl, $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'unlink_document_device',
+    'document_id' => (string) $printDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 403, 'Geräteverknüpfung konnte ohne notwendige Rechte entfernt werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_device',
+    'document_id' => (string) $printDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 400, 'Doppelte Geräteverknüpfung wurde akzeptiert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_device',
+    'document_id' => (string) $printDocument['id'], 'device_id' => (string) $deviceId,
+]);
+httpExpect($status === 303, 'Geräteverknüpfung konnte nicht entfernt werden.');
+[$status, $linkedDevicePage] = testRequest('/?id=' . $deviceId, $cookie);
+httpExpect($status === 200 && !str_contains($linkedDevicePage, 'Drucktest aktuell'),
+    'Das entfernte Dokument wird in der Geräteansicht weiterhin angezeigt.');
+$documentLinkEvents = $db->prepare(
+    "SELECT event_type FROM audit_events WHERE entity_type = 'document' AND entity_id = ?
+     AND event_type IN ('documentation_device_linked', 'documentation_device_unlinked') ORDER BY sequence"
+);
+$documentLinkEvents->execute([(string) $printDocument['id']]);
+httpExpect($documentLinkEvents->fetchAll(PDO::FETCH_COLUMN)
+    === ['documentation_device_linked', 'documentation_device_unlinked'],
+    'Geräteverknüpfung und Entfernung wurden nicht korrekt protokolliert.');
+foreach ([$printDocument['id'], $restrictedDeviceDocument['id']] as $linkedDocumentId) {
+    [$status] = testRequest($documentUrl, $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'link_document_license_pool',
+        'document_id' => (string) $linkedDocumentId, 'pool_id' => (string) $userPoolId,
+    ]);
+    httpExpect($status === 303, 'Lizenzbestand konnte nicht mit Dokument verknüpft werden.');
+}
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, 'Verknüpfte Lizenzbestände')
+    && str_contains($documentPage, '/?lizenzen=1#license-pool-' . $userPoolId)
+    && !str_contains($documentPage, $testLicenseKey),
+    'Lizenzverknüpfung fehlt in der Dokumentansicht.');
+$poolReadEvents = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_read'
+     AND entity_type = 'document' AND entity_id = ? AND details LIKE '%license_pool%'"
+);
+$poolReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+$poolReadBefore = (int) $poolReadEvents->fetchColumn();
+[$status, $linkedPoolPage] = testRequest('/?lizenzen=1', $cookie);
+$poolReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+httpExpect($status === 200 && str_contains($linkedPoolPage, 'Drucktest aktuell')
+    && str_contains($linkedPoolPage, 'Eingeschränktes Gerätedokument')
+    && (int) $poolReadEvents->fetchColumn() === $poolReadBefore + 1,
+    'Lizenzansicht zeigt die Dokumente nicht oder protokolliert den eingeschränkten Zugriff nicht.');
+[$status, $unprivilegedDocumentPage] = testRequest($documentUrl, $otherCookie);
+httpExpect($status === 200 && !str_contains($unprivilegedDocumentPage, 'Verknüpfte Lizenzbestände'),
+    'Lizenzverknüpfung ohne Inventar-Leserecht angezeigt.');
+[$status] = testRequest($documentUrl, $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'unlink_document_license_pool',
+    'document_id' => (string) $printDocument['id'], 'pool_id' => (string) $userPoolId,
+]);
+httpExpect($status === 403, 'Lizenzverknüpfung ohne Rechte verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => 'invalid', 'action' => 'unlink_document_license_pool',
+    'document_id' => (string) $printDocument['id'], 'pool_id' => (string) $userPoolId,
+]);
+httpExpect($status === 400, 'Lizenzverknüpfung ohne CSRF-Schutz verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_license_pool',
+    'document_id' => (string) $printDocument['id'], 'pool_id' => (string) $userPoolId,
+]);
+httpExpect($status === 400, 'Doppelte Lizenzverknüpfung wurde akzeptiert.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nicht gesetzt werden.');
+[$status, $otherPoolPage] = testRequest('/?lizenzen=1', $otherCookie);
+httpExpect($status === 200 && str_contains($otherPoolPage, 'Drucktest aktuell')
+    && !str_contains($otherPoolPage, 'Eingeschränktes Gerätedokument'),
+    'Lizenzansicht zeigt eingeschränkte Dokumente ohne Berechtigung und 2FA.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nicht entzogen werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'archive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Dokument konnte nicht archiviert werden.');
+[$status, $linkedPoolPage] = testRequest('/?lizenzen=1', $cookie);
+httpExpect($status === 200 && str_contains($linkedPoolPage, 'Drucktest aktuell')
+    && str_contains($linkedPoolPage, 'Archiviert'), 'Archiviertes Dokument fehlt in der Lizenzansicht.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_license_pool',
+    'document_id' => (string) $printDocument['id'], 'pool_id' => (string) $userPoolId,
+]);
+httpExpect($status === 400, 'Lizenzverknüpfung eines archivierten Dokuments verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unarchive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Dokument konnte nicht wiederhergestellt werden.');
+$db->prepare("UPDATE license_pools SET status = 'archived' WHERE id = ?")->execute([$userPoolId]);
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, '/?lizenzen=1#license-pool-' . $userPoolId),
+    'Archivierter Lizenzbestand fehlt in der Dokumentansicht.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_license_pool',
+    'document_id' => (string) $printDocument['id'], 'pool_id' => (string) $userPoolId,
+]);
+httpExpect($status === 400, 'Verknüpfung eines archivierten Lizenzbestands verändert.');
+$db->prepare("UPDATE license_pools SET status = 'active' WHERE id = ?")->execute([$userPoolId]);
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_license_pool',
+    'document_id' => (string) $printDocument['id'], 'pool_id' => (string) $userPoolId,
+]);
+httpExpect($status === 303, 'Lizenzverknüpfung konnte nicht entfernt werden.');
+$poolLinkEvents = $db->prepare(
+    "SELECT event_type FROM audit_events WHERE entity_type = 'document' AND entity_id = ?
+     AND event_type IN ('documentation_license_pool_linked', 'documentation_license_pool_unlinked') ORDER BY sequence"
+);
+$poolLinkEvents->execute([(string) $printDocument['id']]);
+httpExpect($poolLinkEvents->fetchAll(PDO::FETCH_COLUMN)
+    === ['documentation_license_pool_linked', 'documentation_license_pool_unlinked'],
+    'Lizenzverknüpfung und Entfernung wurden nicht korrekt protokolliert.');
+foreach ([$printDocument['id'], $restrictedDeviceDocument['id']] as $linkedDocumentId) {
+    [$status] = testRequest($documentUrl, $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'link_document_software_product',
+        'document_id' => (string) $linkedDocumentId, 'product_id' => (string) $licenseProductId,
+    ]);
+    httpExpect($status === 303, 'Softwareprodukt konnte nicht mit Dokument verknüpft werden.');
+}
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, 'Verknüpfte Softwareprodukte')
+    && str_contains($documentPage, '/?lizenzen=1#software-product-' . $licenseProductId)
+    && !str_contains($documentPage, $testLicenseKey), 'Softwareprodukt fehlt in der Dokumentansicht.');
+$productReadEvents = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_read'
+     AND entity_type = 'document' AND entity_id = ? AND details LIKE '%software_product%'"
+);
+$productReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+$productReadBefore = (int) $productReadEvents->fetchColumn();
+[$status, $productPage] = testRequest('/?lizenzen=1', $cookie);
+$productReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+httpExpect($status === 200 && str_contains($productPage, 'id="software-product-' . $licenseProductId . '"')
+    && str_contains($productPage, 'Drucktest aktuell')
+    && str_contains($productPage, 'Eingeschränktes Gerätedokument')
+    && (int) $productReadEvents->fetchColumn() === $productReadBefore + 1,
+    'Produktansicht oder Protokollierung eingeschränkter Dokumente fehlerhaft.');
+[$status, $unprivilegedDocumentPage] = testRequest($documentUrl, $otherCookie);
+httpExpect($status === 200 && !str_contains($unprivilegedDocumentPage, 'Verknüpfte Softwareprodukte'),
+    'Softwareproduktverknüpfung ohne Inventar-Leserecht angezeigt.');
+[$status] = testRequest($documentUrl, $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'unlink_document_software_product',
+    'document_id' => (string) $printDocument['id'], 'product_id' => (string) $licenseProductId,
+]);
+httpExpect($status === 403, 'Softwareproduktverknüpfung ohne Rechte verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => 'invalid', 'action' => 'unlink_document_software_product',
+    'document_id' => (string) $printDocument['id'], 'product_id' => (string) $licenseProductId,
+]);
+httpExpect($status === 400, 'Softwareproduktverknüpfung ohne CSRF-Schutz verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_software_product',
+    'document_id' => (string) $printDocument['id'], 'product_id' => (string) $licenseProductId,
+]);
+httpExpect($status === 400, 'Doppelte Softwareproduktverknüpfung wurde akzeptiert.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nicht gesetzt werden.');
+[$status, $otherProductPage] = testRequest('/?lizenzen=1', $otherCookie);
+httpExpect($status === 200 && str_contains($otherProductPage, 'Drucktest aktuell')
+    && !str_contains($otherProductPage, 'Eingeschränktes Gerätedokument'),
+    'Produktansicht zeigt eingeschränkte Dokumente ohne Berechtigung und 2FA.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte nicht entzogen werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'archive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Dokument konnte nicht archiviert werden.');
+[$status, $productPage] = testRequest('/?lizenzen=1', $cookie);
+httpExpect($status === 200 && str_contains($productPage, 'Drucktest aktuell')
+    && str_contains($productPage, 'Archiviert'), 'Archiviertes Dokument fehlt in der Produktansicht.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_software_product',
+    'document_id' => (string) $printDocument['id'], 'product_id' => (string) $licenseProductId,
+]);
+httpExpect($status === 400, 'Softwareproduktverknüpfung eines archivierten Dokuments verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unarchive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Dokument konnte nicht wiederhergestellt werden.');
+$db->prepare('UPDATE software_products SET active = 0 WHERE id = ?')->execute([$licenseProductId]);
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, '/?lizenzen=1#software-product-' . $licenseProductId)
+    && str_contains($documentPage, 'Inaktiv'), 'Inaktives Produkt fehlt in der Dokumentansicht.');
+$db->exec('RENAME TABLE document_device_links TO test_document_device_links');
+try {
+    [$status, $documentPage] = testRequest($documentUrl, $cookie);
+    httpExpect($status === 200 && str_contains($documentPage, '/?lizenzen=1#software-product-' . $licenseProductId)
+        && str_contains($documentPage, '/?lizenzen=1#license-pool-' . $userPoolId) === false
+        && str_contains($documentPage, 'Keine Lizenzbestände verknüpft.'),
+        'Lizenzverknüpfungen hängen fälschlich von der Geräteverknüpfungsmigration ab.');
+} finally {
+    $db->exec('RENAME TABLE test_document_device_links TO document_device_links');
+}
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_software_product',
+    'document_id' => (string) $printDocument['id'], 'product_id' => (string) $licenseProductId,
+]);
+httpExpect($status === 303, 'Verknüpfung eines inaktiven Softwareprodukts konnte nicht entfernt werden.');
+$db->prepare('UPDATE software_products SET active = 1 WHERE id = ?')->execute([$licenseProductId]);
+$productLinkEvents = $db->prepare(
+    "SELECT event_type FROM audit_events WHERE entity_type = 'document' AND entity_id = ?
+     AND event_type IN ('documentation_software_product_linked', 'documentation_software_product_unlinked') ORDER BY sequence"
+);
+$productLinkEvents->execute([(string) $printDocument['id']]);
+httpExpect($productLinkEvents->fetchAll(PDO::FETCH_COLUMN)
+    === ['documentation_software_product_linked', 'documentation_software_product_unlinked'],
+    'Softwareproduktverknüpfung und Entfernung wurden nicht korrekt protokolliert.');
+$db->prepare('UPDATE app_users SET can_manage_tickets = 1 WHERE id = ?')->execute([$adminId]);
+$db->prepare(
+    "INSERT INTO tickets (device_id, created_by, inventory_number_snapshot, subject, category, description)
+     VALUES (?, ?, 'test-ticket-device', 'Dokument-Ticket-Test', 'device', 'Testbeschreibung')"
+)->execute([$deviceId, $adminId]);
+$documentTicketId = (int) $db->lastInsertId();
+[$status] = testRequest($documentUrl, $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'link_document_ticket',
+    'document_id' => (string) $printDocument['id'], 'ticket_id' => (string) $documentTicketId,
+]);
+httpExpect($status === 403, 'Ticketverknüpfung ohne notwendige Rechte erlaubt.');
+foreach ([$printDocument['id'], $restrictedDeviceDocument['id']] as $documentId) {
+    [$status] = testRequest($documentUrl, $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'link_document_ticket',
+        'document_id' => (string) $documentId, 'ticket_id' => (string) $documentTicketId,
+    ]);
+    httpExpect($status === 303, 'Ticket konnte nicht mit dem Dokument verknüpft werden.');
+}
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_ticket',
+    'document_id' => (string) $printDocument['id'], 'ticket_id' => (string) $documentTicketId,
+]);
+httpExpect($status === 400, 'Doppelte Ticketverknüpfung wurde akzeptiert.');
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, 'Dokument-Ticket-Test')
+    && str_contains($documentPage, 'ticket_exact=' . $documentTicketId),
+    'Die Dokumentansicht zeigt die direkte Ticketverknüpfung nicht an.');
+[$status, $unprivilegedDocumentPage] = testRequest($documentUrl, $otherCookie);
+httpExpect($status === 200 && !str_contains($unprivilegedDocumentPage, 'Dokument-Ticket-Test'),
+    'Die Dokumentansicht zeigt Ticketdaten ohne Ticketrecht.');
+$ticketUrl = '/?tickets=1&ticket_exact=' . $documentTicketId . '&ticket_edit=' . $documentTicketId;
+$ticketReadEvents = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_read'
+     AND entity_type = 'document' AND entity_id = ? AND details LIKE '%ticket_detail%'"
+);
+$ticketReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+$ticketReadEventsBefore = (int) $ticketReadEvents->fetchColumn();
+[$status, $ticketPage] = testRequest($ticketUrl, $cookie);
+$ticketReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+httpExpect($status === 200 && str_contains($ticketPage, 'Drucktest aktuell')
+    && str_contains($ticketPage, 'Eingeschränktes Gerätedokument')
+    && (int) $ticketReadEvents->fetchColumn() === $ticketReadEventsBefore + 1,
+    'Die Ticketansicht oder Protokollierung der verknüpften Dokumente ist fehlerhaft.');
+[$status, , $updatedTicketHeaders] = testRequest($ticketUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'update_ticket', 'ticket_id' => (string) $documentTicketId,
+    'ticket_exact' => (string) $documentTicketId, 'status' => 'in_progress', 'assignee_id' => '', 'note' => '',
+]);
+httpExpect($status === 303 && str_contains(implode("\n", $updatedTicketHeaders), 'ticket_exact=' . $documentTicketId),
+    'Die direkte Ticketansicht geht beim Aktualisieren verloren.');
+$db->prepare('UPDATE app_users SET can_manage_tickets = 1 WHERE id = ?')->execute([$otherId]);
+[$status, $otherDocumentPage] = testRequest($documentUrl, $otherCookie);
+httpExpect($status === 200 && str_contains($otherDocumentPage, 'Dokument-Ticket-Test'),
+    'Die Dokumentansicht zeigt Ticketverknüpfungen ohne Inventarrecht nicht an.');
+[$status, $otherTicketPage] = testRequest($ticketUrl, $otherCookie);
+httpExpect($status === 200 && str_contains($otherTicketPage, 'Drucktest aktuell')
+    && !str_contains($otherTicketPage, 'Eingeschränktes Gerätedokument'),
+    'Die Ticketansicht umgeht das Leserecht für eingeschränkte Dokumente.');
+$db->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")->execute([$otherId]);
+[$status, $otherTicketPage] = testRequest($ticketUrl, $otherCookie);
+httpExpect($status === 200 && !str_contains($otherTicketPage, 'Drucktest aktuell'),
+    'Die Ticketansicht zeigt Dokumente ohne IT-Gruppenmitgliedschaft.');
+$membership->execute([$otherId]);
+$db->prepare('UPDATE app_users SET can_manage_tickets = 0 WHERE id = ?')->execute([$otherId]);
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'archive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Mit Ticket verknüpftes Dokument konnte nicht archiviert werden.');
+[$status, $ticketPage] = testRequest($ticketUrl, $cookie);
+httpExpect($status === 200 && str_contains($ticketPage, 'Drucktest aktuell') && str_contains($ticketPage, 'Archiviert'),
+    'Archiviertes Dokument fehlt in der Ticketansicht.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_ticket',
+    'document_id' => (string) $printDocument['id'], 'ticket_id' => (string) $documentTicketId,
+]);
+httpExpect($status === 400, 'Ticketverknüpfung eines archivierten Dokuments konnte entfernt werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unarchive_documentation',
+    'document_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Mit Ticket verknüpftes Dokument konnte nicht wiederhergestellt werden.');
+$db->prepare("UPDATE tickets SET status = 'archived' WHERE id = ?")->execute([$documentTicketId]);
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, 'Dokument-Ticket-Test')
+    && str_contains($documentPage, 'Archiviert'), 'Archiviertes Ticket fehlt in der Dokumentansicht.');
+[$status, $ticketPage] = testRequest($ticketUrl, $cookie);
+httpExpect($status === 200 && str_contains($ticketPage, 'Drucktest aktuell')
+    && !str_contains($ticketPage, 'Ticket aktualisieren'), 'Archiviertes Ticket ist nicht schreibgeschützt.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_ticket',
+    'document_id' => (string) $printDocument['id'], 'ticket_id' => (string) $documentTicketId,
+]);
+httpExpect($status === 400, 'Verknüpfung eines archivierten Tickets konnte entfernt werden.');
+$db->prepare("UPDATE tickets SET status = 'new' WHERE id = ?")->execute([$documentTicketId]);
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_ticket',
+    'document_id' => (string) $printDocument['id'], 'ticket_id' => (string) $documentTicketId,
+]);
+httpExpect($status === 303, 'Ticketverknüpfung konnte nicht entfernt werden.');
+$ticketLinkEvents = $db->prepare(
+    "SELECT event_type FROM audit_events WHERE entity_type = 'document' AND entity_id = ?
+     AND event_type IN ('documentation_ticket_linked', 'documentation_ticket_unlinked') ORDER BY sequence"
+);
+$ticketLinkEvents->execute([(string) $printDocument['id']]);
+httpExpect($ticketLinkEvents->fetchAll(PDO::FETCH_COLUMN)
+    === ['documentation_ticket_linked', 'documentation_ticket_unlinked'],
+    'Ticketverknüpfung und Entfernung wurden nicht korrekt protokolliert.');
+$db->prepare('UPDATE app_users SET can_manage_tickets = 0 WHERE id = ?')->execute([$adminId]);
+$relatedInput = $documentInput;
+$relatedInput['title'] = 'Verknüpftes Testdokument';
+$relatedDocument = documentationCreate($db, $adminId, true, $relatedInput);
+foreach ([$relatedDocument['id'], $restrictedDeviceDocument['id']] as $relatedId) {
+    [$status] = testRequest($documentUrl, $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'link_document_relation',
+        'document_id' => (string) $printDocument['id'], 'related_id' => (string) $relatedId,
+    ]);
+    httpExpect($status === 303, 'Dokument konnte nicht verknüpft werden.');
+}
+$relatedReadEvents = $db->prepare(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'documentation_read'
+     AND entity_type = 'document' AND entity_id = ? AND details LIKE '%document_related%'"
+);
+$relatedReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+$relatedReadEventsBefore = (int) $relatedReadEvents->fetchColumn();
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+$relatedReadEvents->execute([(string) $restrictedDeviceDocument['id']]);
+httpExpect($status === 200 && str_contains($documentPage, 'Verknüpftes Testdokument')
+    && str_contains($documentPage, 'Eingeschränktes Gerätedokument')
+    && (int) $relatedReadEvents->fetchColumn() === $relatedReadEventsBefore + 1,
+    'Dokumentverknüpfungen oder die Protokollierung eingeschränkter Ziele fehlen.');
+[$status, $otherDocumentPage] = testRequest($documentUrl, $otherCookie);
+httpExpect($status === 200 && str_contains($otherDocumentPage, 'Verknüpftes Testdokument')
+    && !str_contains($otherDocumentPage, 'Eingeschränktes Gerätedokument'),
+    'Die Dokumentverknüpfung zeigt eingeschränkte Ziele ohne Berechtigung.');
+[$status] = testRequest($documentUrl, $otherCookie, [
+    'csrf' => testCsrf($otherLicensePage), 'action' => 'unlink_document_relation',
+    'document_id' => (string) $printDocument['id'], 'related_id' => (string) $relatedDocument['id'],
+]);
+httpExpect($status === 403, 'Dokumentverknüpfung ohne Bearbeitungsrecht verändert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_relation',
+    'document_id' => (string) $printDocument['id'], 'related_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 400, 'Selbstverknüpfung eines Dokuments wurde akzeptiert.');
+$reverseUrl = '/?dokumentation=1&dokument=' . $relatedDocument['id'];
+[$status, $reversePage] = testRequest($reverseUrl, $cookie);
+httpExpect($status === 200 && str_contains($reversePage, 'Drucktest aktuell'),
+    'Die Dokumentverknüpfung wird nicht in beide Richtungen angezeigt.');
+[$status] = testRequest($reverseUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'link_document_relation',
+    'document_id' => (string) $relatedDocument['id'], 'related_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 400, 'Umgekehrte doppelte Dokumentverknüpfung wurde akzeptiert.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'archive_documentation',
+    'document_id' => (string) $relatedDocument['id'],
+]);
+httpExpect($status === 303, 'Verknüpftes Dokument konnte nicht archiviert werden.');
+[$status, $documentPage] = testRequest($documentUrl, $cookie);
+httpExpect($status === 200 && str_contains($documentPage, 'Verknüpftes Testdokument')
+    && str_contains($documentPage, 'Archiviert'), 'Archiviertes Zieldokument wird nicht angezeigt.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_relation',
+    'document_id' => (string) $printDocument['id'], 'related_id' => (string) $relatedDocument['id'],
+]);
+httpExpect($status === 400, 'Archivierte Dokumentverknüpfung konnte verändert werden.');
+[$status] = testRequest($documentUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unarchive_documentation',
+    'document_id' => (string) $relatedDocument['id'],
+]);
+httpExpect($status === 303, 'Verknüpftes Dokument konnte nicht wiederhergestellt werden.');
+[$status] = testRequest($reverseUrl, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'unlink_document_relation',
+    'document_id' => (string) $relatedDocument['id'], 'related_id' => (string) $printDocument['id'],
+]);
+httpExpect($status === 303, 'Umgekehrte Dokumentverknüpfung konnte nicht entfernt werden.');
+$relationEvents = $db->prepare(
+    "SELECT event_type FROM audit_events WHERE event_type IN ('documentation_relation_linked', 'documentation_relation_unlinked')
+     AND ((entity_id = ? AND details LIKE ?) OR (entity_id = ? AND details LIKE ?)) ORDER BY sequence"
+);
+$relationEvents->execute([
+    (string) $printDocument['id'], '%"related_document_id":' . $relatedDocument['id'] . '%',
+    (string) $relatedDocument['id'], '%"related_document_id":' . $printDocument['id'] . '%',
+]);
+httpExpect($relationEvents->fetchAll(PDO::FETCH_COLUMN)
+    === ['documentation_relation_linked', 'documentation_relation_unlinked'],
+    'Dokumentverknüpfung und Entfernung wurden nicht protokolliert.');
 foreach ([
     ['action' => 'assign_license_user', 'user_name' => 'blocked-' . bin2hex(random_bytes(6))],
     ['action' => 'unassign_license_user', 'assignment_id' => (string) $firstUserAssignmentId, 'confirm_unassign' => '1'],

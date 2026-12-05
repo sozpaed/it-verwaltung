@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/inventory.php';
+require_once __DIR__ . '/licenses.php';
+require_once __DIR__ . '/tickets.php';
 require_once __DIR__ . '/users.php';
 
 const DOCUMENT_TYPES = [
@@ -37,6 +39,685 @@ function documentationModuleAvailable(PDO $database): bool
         }
     }
     return documentationAccessAvailable($database);
+}
+
+function documentationDeviceLinksAvailable(PDO $database): bool
+{
+    $query = $database->query(
+        "SELECT engine FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'document_device_links'"
+    );
+    $engine = $query->fetchColumn();
+    if ($engine === false) {
+        return false;
+    }
+    if ($engine !== 'InnoDB') {
+        throw new RuntimeException('Die Tabelle für Dokument-Geräteverknüpfungen muss InnoDB verwenden.');
+    }
+    return true;
+}
+
+function documentationRequireInventoryRead(PDO $database, int $userId): void
+{
+    if (!inventoryAccessPermissionsAvailable($database)) {
+        throw new RuntimeException('Inventarberechtigungen sind nicht eingerichtet.');
+    }
+    $query = $database->prepare('SELECT can_read_inventory FROM app_users WHERE id = ? AND active = 1');
+    $query->execute([$userId]);
+    if (!(bool) $query->fetchColumn()) {
+        throw new RuntimeException('Für Inventar- und Lizenzverknüpfungen ist das Inventar-Leserecht erforderlich.');
+    }
+}
+
+function documentationDeviceLinks(PDO $database, int $documentId, int $actorId, bool $twoFactorComplete): array
+{
+    if (!documentationDeviceLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Geräteverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $actorId);
+    documentationGet($database, $documentId, $actorId, $twoFactorComplete);
+    $query = $database->prepare(
+        'SELECT d.id, d.inventory_number, d.designation
+         FROM document_device_links l INNER JOIN devices d ON d.id = l.device_id
+         WHERE l.document_id = ? ORDER BY d.inventory_number'
+    );
+    $query->execute([$documentId]);
+    return $query->fetchAll();
+}
+
+function documentationForDevice(PDO $database, int $deviceId, int $userId, bool $twoFactorComplete): array
+{
+    if (!documentationModuleAvailable($database) || !documentationDeviceLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Geräteverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    $account = documentationAccount($database, $userId);
+    if ($account === null || !$account['group_member']) {
+        throw new RuntimeException('Die IT-Gruppenmitgliedschaft ist erforderlich.');
+    }
+    $restrictedAllowed = restrictedDocumentationAccessAllowed($account, true, $twoFactorComplete);
+    $query = $database->prepare(
+        "SELECT d.id, d.title, d.is_restricted, d.archived_at
+         FROM document_device_links l
+         INNER JOIN documents d ON d.id = l.document_id
+         INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+         WHERE l.device_id = ? AND (d.is_restricted = 0 OR ? = 1)
+         ORDER BY d.title, d.id"
+    );
+    $query->execute([$deviceId, $restrictedAllowed ? 1 : 0]);
+    return $query->fetchAll();
+}
+
+function documentationDeviceOptions(PDO $database, int $actorId): array
+{
+    documentationRequireInventoryRead($database, $actorId);
+    return $database->query('SELECT id, inventory_number, designation FROM devices ORDER BY inventory_number')
+        ->fetchAll();
+}
+
+function documentationChangeDeviceLink(
+    PDO $database,
+    int $documentId,
+    int $deviceId,
+    int $actorId,
+    bool $twoFactorComplete,
+    bool $link
+): void {
+    if (!documentationDeviceLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Geräteverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $actorId);
+    documentationRequireManager($database, $actorId, false, $twoFactorComplete);
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
+    try {
+        $query = $database->prepare(
+            "SELECT d.is_restricted FROM documents d
+             INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+             WHERE d.id = ? AND d.archived_at IS NULL FOR UPDATE"
+        );
+        $query->execute([$documentId]);
+        $document = $query->fetch();
+        if ($document === false
+            || !documentationCanRead($database, $actorId, (bool) $document['is_restricted'], $twoFactorComplete)) {
+            throw new InvalidArgumentException('Dokument nicht gefunden oder archiviert.');
+        }
+        $device = $database->prepare('SELECT id FROM devices WHERE id = ? FOR UPDATE');
+        $device->execute([$deviceId]);
+        if (!$device->fetchColumn()) {
+            throw new InvalidArgumentException('Das Inventarobjekt wurde nicht gefunden.');
+        }
+        if ($link) {
+            $existing = $database->prepare(
+                'SELECT 1 FROM document_device_links WHERE document_id = ? AND device_id = ?'
+            );
+            $existing->execute([$documentId, $deviceId]);
+            if ($existing->fetchColumn()) {
+                throw new InvalidArgumentException('Das Inventarobjekt ist bereits verknüpft.');
+            }
+            $change = $database->prepare(
+                'INSERT INTO document_device_links (document_id, device_id) VALUES (?, ?)'
+            );
+        } else {
+            $change = $database->prepare(
+                'DELETE FROM document_device_links WHERE document_id = ? AND device_id = ?'
+            );
+        }
+        $change->execute([$documentId, $deviceId]);
+        if (!$link && $change->rowCount() !== 1) {
+            throw new InvalidArgumentException('Die Geräteverknüpfung wurde nicht gefunden.');
+        }
+        if ($ownsTransaction) {
+            $database->commit();
+        }
+    } catch (Throwable $exception) {
+        if ($ownsTransaction && $database->inTransaction()) {
+            $database->rollBack();
+        }
+        throw $exception;
+    }
+}
+
+function documentationTicketLinksAvailable(PDO $database): bool
+{
+    $query = $database->query(
+        "SELECT engine FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'document_ticket_links'"
+    );
+    $engine = $query->fetchColumn();
+    if ($engine === false) {
+        return false;
+    }
+    if ($engine !== 'InnoDB') {
+        throw new RuntimeException('Die Tabelle für Dokument-Ticketverknüpfungen muss InnoDB verwenden.');
+    }
+    return true;
+}
+
+function documentationRequireTicketRead(PDO $database, int $userId): void
+{
+    if (!ticketPermissionsAvailable($database) || !ticketsAvailable($database)) {
+        throw new RuntimeException('Das Ticketmodul ist nicht eingerichtet.');
+    }
+    if (!ticketActorAllowed($database, $userId)) {
+        throw new RuntimeException('Das Ticketbearbeitungsrecht ist erforderlich.');
+    }
+}
+
+function documentationTicketLinks(PDO $database, int $documentId, int $userId, bool $twoFactorComplete): array
+{
+    if (!documentationTicketLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Ticketverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireTicketRead($database, $userId);
+    documentationGet($database, $documentId, $userId, $twoFactorComplete);
+    $query = $database->prepare(
+        'SELECT t.id, t.subject, t.status FROM document_ticket_links l
+         INNER JOIN tickets t ON t.id = l.ticket_id WHERE l.document_id = ? ORDER BY t.id DESC'
+    );
+    $query->execute([$documentId]);
+    return $query->fetchAll();
+}
+
+function documentationTicketOptions(PDO $database, int $userId): array
+{
+    documentationRequireTicketRead($database, $userId);
+    return $database->query(
+        "SELECT id, subject FROM tickets WHERE status IN ('new', 'in_progress', 'waiting', 'resolved')
+         ORDER BY id DESC"
+    )->fetchAll();
+}
+
+function documentationForTicket(PDO $database, int $ticketId, int $userId, bool $twoFactorComplete): array
+{
+    if (!documentationModuleAvailable($database) || !documentationTicketLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Ticketverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireTicketRead($database, $userId);
+    $account = documentationAccount($database, $userId);
+    if ($account === null || !$account['group_member']) {
+        throw new RuntimeException('Die IT-Gruppenmitgliedschaft ist erforderlich.');
+    }
+    $restrictedAllowed = restrictedDocumentationAccessAllowed($account, true, $twoFactorComplete);
+    $query = $database->prepare(
+        "SELECT d.id, d.title, d.is_restricted, d.archived_at
+         FROM document_ticket_links l
+         INNER JOIN documents d ON d.id = l.document_id
+         INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+         WHERE l.ticket_id = ? AND (d.is_restricted = 0 OR ? = 1)
+         ORDER BY d.title, d.id"
+    );
+    $query->execute([$ticketId, $restrictedAllowed ? 1 : 0]);
+    return $query->fetchAll();
+}
+
+function documentationChangeTicketLink(
+    PDO $database,
+    int $documentId,
+    int $ticketId,
+    int $actorId,
+    bool $twoFactorComplete,
+    bool $link
+): void {
+    if (!documentationTicketLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Ticketverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireTicketRead($database, $actorId);
+    documentationRequireManager($database, $actorId, false, $twoFactorComplete);
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
+    try {
+        $query = $database->prepare(
+            "SELECT d.is_restricted FROM documents d
+             INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+             WHERE d.id = ? AND d.archived_at IS NULL FOR UPDATE"
+        );
+        $query->execute([$documentId]);
+        $document = $query->fetch();
+        if ($document === false
+            || !documentationCanRead($database, $actorId, (bool) $document['is_restricted'], $twoFactorComplete)) {
+            throw new InvalidArgumentException('Dokument nicht gefunden oder archiviert.');
+        }
+        $ticket = $database->prepare('SELECT status FROM tickets WHERE id = ? FOR UPDATE');
+        $ticket->execute([$ticketId]);
+        $status = $ticket->fetchColumn();
+        if (!is_string($status) || !in_array($status, TICKET_EDITABLE_STATUSES, true)) {
+            throw new InvalidArgumentException('Ticket nicht gefunden, deaktiviert oder archiviert.');
+        }
+        if ($link) {
+            $existing = $database->prepare(
+                'SELECT 1 FROM document_ticket_links WHERE document_id = ? AND ticket_id = ?'
+            );
+            $existing->execute([$documentId, $ticketId]);
+            if ($existing->fetchColumn()) {
+                throw new InvalidArgumentException('Das Ticket ist bereits verknüpft.');
+            }
+            $change = $database->prepare('INSERT INTO document_ticket_links (document_id, ticket_id) VALUES (?, ?)');
+        } else {
+            $change = $database->prepare('DELETE FROM document_ticket_links WHERE document_id = ? AND ticket_id = ?');
+        }
+        $change->execute([$documentId, $ticketId]);
+        if (!$link && $change->rowCount() !== 1) {
+            throw new InvalidArgumentException('Die Ticketverknüpfung wurde nicht gefunden.');
+        }
+        if ($ownsTransaction) {
+            $database->commit();
+        }
+    } catch (Throwable $exception) {
+        if ($ownsTransaction && $database->inTransaction()) {
+            $database->rollBack();
+        }
+        throw $exception;
+    }
+}
+
+function documentationRelationsAvailable(PDO $database): bool
+{
+    $query = $database->query(
+        "SELECT engine FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'document_relations'"
+    );
+    $engine = $query->fetchColumn();
+    if ($engine === false) {
+        return false;
+    }
+    if ($engine !== 'InnoDB') {
+        throw new RuntimeException('Die Tabelle für Dokumentverknüpfungen muss InnoDB verwenden.');
+    }
+    return true;
+}
+
+function documentationRelatedDocuments(PDO $database, int $documentId, int $userId, bool $twoFactorComplete): array
+{
+    if (!documentationRelationsAvailable($database)) {
+        throw new RuntimeException('Dokumentverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationGet($database, $documentId, $userId, $twoFactorComplete);
+    $account = documentationAccount($database, $userId);
+    if ($account === null || !$account['group_member']) {
+        throw new RuntimeException('Die IT-Gruppenmitgliedschaft ist erforderlich.');
+    }
+    $restrictedAllowed = restrictedDocumentationAccessAllowed($account, true, $twoFactorComplete);
+    $query = $database->prepare(
+        "SELECT d.id, d.title, d.is_restricted, d.archived_at
+         FROM document_relations r
+         INNER JOIN documents d ON d.id = CASE
+             WHEN r.document_low_id = ? THEN r.document_high_id ELSE r.document_low_id END
+         INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+         WHERE (r.document_low_id = ? OR r.document_high_id = ?)
+           AND (d.is_restricted = 0 OR ? = 1)
+         ORDER BY d.title, d.id"
+    );
+    $query->execute([$documentId, $documentId, $documentId, $restrictedAllowed ? 1 : 0]);
+    return $query->fetchAll();
+}
+
+function documentationChangeRelation(
+    PDO $database,
+    int $documentId,
+    int $relatedId,
+    int $actorId,
+    bool $twoFactorComplete,
+    bool $link
+): void {
+    if (!documentationRelationsAvailable($database)) {
+        throw new RuntimeException('Dokumentverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireManager($database, $actorId, false, $twoFactorComplete);
+    if ($documentId === $relatedId) {
+        throw new InvalidArgumentException('Ein Dokument kann nicht mit sich selbst verknüpft werden.');
+    }
+    $lowId = min($documentId, $relatedId);
+    $highId = max($documentId, $relatedId);
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
+    try {
+        $query = $database->prepare(
+            "SELECT d.id, d.is_restricted, d.archived_at FROM documents d
+             INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+             WHERE d.id IN (?, ?) ORDER BY d.id FOR UPDATE"
+        );
+        $query->execute([$lowId, $highId]);
+        $documents = $query->fetchAll();
+        if (count($documents) !== 2) {
+            throw new InvalidArgumentException('Dokument nicht gefunden.');
+        }
+        foreach ($documents as $document) {
+            if ($document['archived_at'] !== null
+                || !documentationCanRead($database, $actorId, (bool) $document['is_restricted'], $twoFactorComplete)) {
+                throw new InvalidArgumentException('Dokument nicht gefunden oder archiviert.');
+            }
+        }
+        if ($link) {
+            $existing = $database->prepare(
+                'SELECT 1 FROM document_relations WHERE document_low_id = ? AND document_high_id = ?'
+            );
+            $existing->execute([$lowId, $highId]);
+            if ($existing->fetchColumn()) {
+                throw new InvalidArgumentException('Die Dokumente sind bereits verknüpft.');
+            }
+            $change = $database->prepare(
+                'INSERT INTO document_relations (document_low_id, document_high_id) VALUES (?, ?)'
+            );
+        } else {
+            $change = $database->prepare(
+                'DELETE FROM document_relations WHERE document_low_id = ? AND document_high_id = ?'
+            );
+        }
+        $change->execute([$lowId, $highId]);
+        if (!$link && $change->rowCount() !== 1) {
+            throw new InvalidArgumentException('Die Dokumentverknüpfung wurde nicht gefunden.');
+        }
+        if ($ownsTransaction) {
+            $database->commit();
+        }
+    } catch (Throwable $exception) {
+        if ($ownsTransaction && $database->inTransaction()) {
+            $database->rollBack();
+        }
+        throw $exception;
+    }
+}
+
+function documentationLicensePoolLinksAvailable(PDO $database): bool
+{
+    $query = $database->query(
+        "SELECT engine FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'document_license_pool_links'"
+    );
+    $engine = $query->fetchColumn();
+    if ($engine === false) {
+        return false;
+    }
+    if ($engine !== 'InnoDB') {
+        throw new RuntimeException('Die Tabelle für Dokument-Lizenzverknüpfungen muss InnoDB verwenden.');
+    }
+    return true;
+}
+
+function documentationLicensePoolLinks(PDO $database, int $documentId, int $userId, bool $twoFactorComplete): array
+{
+    if (!licenseCatalogAvailable($database) || !documentationLicensePoolLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Lizenzverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    documentationGet($database, $documentId, $userId, $twoFactorComplete);
+    $query = $database->prepare(
+        'SELECT p.id, p.status, p.license_model, product.name AS product_name, product.publisher
+         FROM document_license_pool_links l
+         INNER JOIN license_pools p ON p.id = l.license_pool_id
+         INNER JOIN software_products product ON product.id = p.product_id
+         WHERE l.document_id = ? ORDER BY product.name, p.id'
+    );
+    $query->execute([$documentId]);
+    return $query->fetchAll();
+}
+
+function documentationLicensePoolOptions(PDO $database, int $userId): array
+{
+    if (!licenseCatalogAvailable($database)) {
+        throw new RuntimeException('Der Lizenzkatalog ist nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    return $database->query(
+        "SELECT p.id, p.license_model, p.status, product.name AS product_name, product.publisher
+         FROM license_pools p INNER JOIN software_products product ON product.id = p.product_id
+         WHERE p.status <> 'archived' ORDER BY product.name, p.id"
+    )->fetchAll();
+}
+
+function documentationForLicensePools(
+    PDO $database,
+    array $poolIds,
+    int $userId,
+    bool $twoFactorComplete
+): array {
+    if (!documentationModuleAvailable($database) || !licenseCatalogAvailable($database)
+        || !documentationLicensePoolLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Lizenzverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    $account = documentationAccount($database, $userId);
+    if ($account === null || !$account['group_member']) {
+        throw new RuntimeException('Die IT-Gruppenmitgliedschaft ist erforderlich.');
+    }
+    foreach ($poolIds as $poolId) {
+        if (!is_int($poolId) || $poolId < 1) {
+            throw new InvalidArgumentException('Ungültiger Lizenzbestand.');
+        }
+    }
+    if ($poolIds === []) {
+        return [];
+    }
+    $restrictedAllowed = restrictedDocumentationAccessAllowed($account, true, $twoFactorComplete);
+    $placeholders = implode(', ', array_fill(0, count($poolIds), '?'));
+    $query = $database->prepare(
+        "SELECT l.license_pool_id, d.id, d.title, d.is_restricted, d.archived_at
+         FROM document_license_pool_links l
+         INNER JOIN documents d ON d.id = l.document_id
+         INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+         WHERE l.license_pool_id IN ($placeholders) AND (d.is_restricted = 0 OR ? = 1)
+         ORDER BY d.title, d.id"
+    );
+    $query->execute([...$poolIds, $restrictedAllowed ? 1 : 0]);
+    return $query->fetchAll();
+}
+
+function documentationChangeLicensePoolLink(
+    PDO $database,
+    int $documentId,
+    int $poolId,
+    int $actorId,
+    bool $twoFactorComplete,
+    bool $link
+): void {
+    if (!licenseCatalogAvailable($database) || !documentationLicensePoolLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Lizenzverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $actorId);
+    documentationRequireManager($database, $actorId, false, $twoFactorComplete);
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
+    try {
+        $query = $database->prepare(
+            "SELECT d.is_restricted FROM documents d
+             INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+             WHERE d.id = ? AND d.archived_at IS NULL FOR UPDATE"
+        );
+        $query->execute([$documentId]);
+        $document = $query->fetch();
+        if ($document === false
+            || !documentationCanRead($database, $actorId, (bool) $document['is_restricted'], $twoFactorComplete)) {
+            throw new InvalidArgumentException('Dokument nicht gefunden oder archiviert.');
+        }
+        $pool = $database->prepare('SELECT status FROM license_pools WHERE id = ? FOR UPDATE');
+        $pool->execute([$poolId]);
+        $status = $pool->fetchColumn();
+        if (!is_string($status) || $status === 'archived') {
+            throw new InvalidArgumentException('Lizenzbestand nicht gefunden oder archiviert.');
+        }
+        if ($link) {
+            $existing = $database->prepare(
+                'SELECT 1 FROM document_license_pool_links WHERE document_id = ? AND license_pool_id = ?'
+            );
+            $existing->execute([$documentId, $poolId]);
+            if ($existing->fetchColumn()) {
+                throw new InvalidArgumentException('Der Lizenzbestand ist bereits verknüpft.');
+            }
+            $change = $database->prepare(
+                'INSERT INTO document_license_pool_links (document_id, license_pool_id) VALUES (?, ?)'
+            );
+        } else {
+            $change = $database->prepare(
+                'DELETE FROM document_license_pool_links WHERE document_id = ? AND license_pool_id = ?'
+            );
+        }
+        $change->execute([$documentId, $poolId]);
+        if (!$link && $change->rowCount() !== 1) {
+            throw new InvalidArgumentException('Die Lizenzverknüpfung wurde nicht gefunden.');
+        }
+        if ($ownsTransaction) {
+            $database->commit();
+        }
+    } catch (Throwable $exception) {
+        if ($ownsTransaction && $database->inTransaction()) {
+            $database->rollBack();
+        }
+        throw $exception;
+    }
+}
+
+function documentationSoftwareProductLinksAvailable(PDO $database): bool
+{
+    $query = $database->query(
+        "SELECT engine FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = 'document_software_product_links'"
+    );
+    $engine = $query->fetchColumn();
+    if ($engine === false) {
+        return false;
+    }
+    if ($engine !== 'InnoDB') {
+        throw new RuntimeException('Die Tabelle für Dokument-Softwareproduktverknüpfungen muss InnoDB verwenden.');
+    }
+    return true;
+}
+
+function documentationSoftwareProductLinks(PDO $database, int $documentId, int $userId, bool $twoFactorComplete): array
+{
+    if (!licenseCatalogAvailable($database) || !documentationSoftwareProductLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Softwareproduktverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    documentationGet($database, $documentId, $userId, $twoFactorComplete);
+    $query = $database->prepare(
+        'SELECT p.id, p.name, p.publisher, p.active
+         FROM document_software_product_links l
+         INNER JOIN software_products p ON p.id = l.software_product_id
+         WHERE l.document_id = ? ORDER BY p.name, p.publisher, p.id'
+    );
+    $query->execute([$documentId]);
+    return $query->fetchAll();
+}
+
+function documentationSoftwareProductOptions(PDO $database, int $userId): array
+{
+    if (!licenseCatalogAvailable($database)) {
+        throw new RuntimeException('Der Lizenzkatalog ist nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    return $database->query('SELECT id, name, publisher, active FROM software_products ORDER BY name, publisher, id')
+        ->fetchAll();
+}
+
+function documentationForSoftwareProducts(
+    PDO $database,
+    array $productIds,
+    int $userId,
+    bool $twoFactorComplete
+): array {
+    if (!documentationModuleAvailable($database) || !licenseCatalogAvailable($database)
+        || !documentationSoftwareProductLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Softwareproduktverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $userId);
+    $account = documentationAccount($database, $userId);
+    if ($account === null || !$account['group_member']) {
+        throw new RuntimeException('Die IT-Gruppenmitgliedschaft ist erforderlich.');
+    }
+    foreach ($productIds as $productId) {
+        if (!is_int($productId) || $productId < 1) {
+            throw new InvalidArgumentException('Ungültiges Softwareprodukt.');
+        }
+    }
+    if ($productIds === []) {
+        return [];
+    }
+    $restrictedAllowed = restrictedDocumentationAccessAllowed($account, true, $twoFactorComplete);
+    $placeholders = implode(', ', array_fill(0, count($productIds), '?'));
+    $query = $database->prepare(
+        "SELECT l.software_product_id, d.id, d.title, d.is_restricted, d.archived_at
+         FROM document_software_product_links l
+         INNER JOIN documents d ON d.id = l.document_id
+         INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+         WHERE l.software_product_id IN ($placeholders) AND (d.is_restricted = 0 OR ? = 1)
+         ORDER BY d.title, d.id"
+    );
+    $query->execute([...$productIds, $restrictedAllowed ? 1 : 0]);
+    return $query->fetchAll();
+}
+
+function documentationChangeSoftwareProductLink(
+    PDO $database,
+    int $documentId,
+    int $productId,
+    int $actorId,
+    bool $twoFactorComplete,
+    bool $link
+): void {
+    if (!licenseCatalogAvailable($database) || !documentationSoftwareProductLinksAvailable($database)) {
+        throw new RuntimeException('Dokument-Softwareproduktverknüpfungen sind nicht eingerichtet.');
+    }
+    documentationRequireInventoryRead($database, $actorId);
+    documentationRequireManager($database, $actorId, false, $twoFactorComplete);
+    $ownsTransaction = !$database->inTransaction();
+    if ($ownsTransaction) {
+        $database->beginTransaction();
+    }
+    try {
+        $query = $database->prepare(
+            "SELECT d.is_restricted FROM documents d
+             INNER JOIN document_target_groups target ON target.document_id = d.id AND target.group_key = 'it'
+             WHERE d.id = ? AND d.archived_at IS NULL FOR UPDATE"
+        );
+        $query->execute([$documentId]);
+        $document = $query->fetch();
+        if ($document === false
+            || !documentationCanRead($database, $actorId, (bool) $document['is_restricted'], $twoFactorComplete)) {
+            throw new InvalidArgumentException('Dokument nicht gefunden oder archiviert.');
+        }
+        $product = $database->prepare('SELECT id FROM software_products WHERE id = ? FOR UPDATE');
+        $product->execute([$productId]);
+        if (!$product->fetchColumn()) {
+            throw new InvalidArgumentException('Softwareprodukt nicht gefunden.');
+        }
+        if ($link) {
+            $existing = $database->prepare(
+                'SELECT 1 FROM document_software_product_links WHERE document_id = ? AND software_product_id = ?'
+            );
+            $existing->execute([$documentId, $productId]);
+            if ($existing->fetchColumn()) {
+                throw new InvalidArgumentException('Das Softwareprodukt ist bereits verknüpft.');
+            }
+            $change = $database->prepare(
+                'INSERT INTO document_software_product_links (document_id, software_product_id) VALUES (?, ?)'
+            );
+        } else {
+            $change = $database->prepare(
+                'DELETE FROM document_software_product_links WHERE document_id = ? AND software_product_id = ?'
+            );
+        }
+        $change->execute([$documentId, $productId]);
+        if (!$link && $change->rowCount() !== 1) {
+            throw new InvalidArgumentException('Die Softwareproduktverknüpfung wurde nicht gefunden.');
+        }
+        if ($ownsTransaction) {
+            $database->commit();
+        }
+    } catch (Throwable $exception) {
+        if ($ownsTransaction && $database->inTransaction()) {
+            $database->rollBack();
+        }
+        throw $exception;
+    }
 }
 
 function documentationValues(array $input): array

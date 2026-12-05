@@ -489,6 +489,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 http_response_code(403);
                 exit('Für interne Tickets ist das separate Ticketbearbeitungsrecht erforderlich.');
             }
+            $exactTicketId = settingId($_POST['ticket_exact'] ?? null);
+            if ($exactTicketId !== null && $exactTicketId !== settingId($_POST['ticket_id'] ?? null, true)) {
+                throw new InvalidArgumentException('Ungültige Ticketansicht.');
+            }
             $result = auditTransaction(
                 $db,
                 fn () => updateTicket($db, (int) $user['id'], $_POST),
@@ -507,7 +511,133 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             );
             redirectTo('/?tickets=1&ticket_edit=' . $result['id']
+                . ($exactTicketId === null ? '' : '&ticket_exact=' . $exactTicketId)
                 . '&aktualisiert=' . $result['id'] . '#ticket-details');
+        }
+        if (in_array($action, ['link_document_software_product', 'unlink_document_software_product'], true)) {
+            if (!$documentationModuleAvailable || !$licenseCatalogAvailable || !documentationSoftwareProductLinksAvailable($db)) {
+                http_response_code(503);
+                exit('Dokument-Softwareproduktverknüpfungen sind noch nicht eingerichtet.');
+            }
+            if (!$canManageDocumentation || !$canReadInventory) {
+                http_response_code(403);
+                exit('Dokumentationsbearbeitungsrecht, IT-Gruppenmitgliedschaft und Inventar-Leserecht sind erforderlich.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $productId = settingId($_POST['product_id'] ?? null, true);
+            $link = $action === 'link_document_software_product';
+            auditTransaction(
+                $db,
+                fn () => documentationChangeSoftwareProductLink(
+                    $db, $documentId, $productId, (int) $user['id'], $twoFactorComplete, $link
+                ),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $link ? 'documentation_software_product_linked' : 'documentation_software_product_unlinked',
+                    ['product_id' => $productId], $documentId, 'document', (string) $documentId
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $documentId . '&produktverknuepfung=1');
+        }
+        if (in_array($action, ['link_document_license_pool', 'unlink_document_license_pool'], true)) {
+            if (!$documentationModuleAvailable || !$licenseCatalogAvailable || !documentationLicensePoolLinksAvailable($db)) {
+                http_response_code(503);
+                exit('Dokument-Lizenzverknüpfungen sind noch nicht eingerichtet.');
+            }
+            if (!$canManageDocumentation || !$canReadInventory) {
+                http_response_code(403);
+                exit('Dokumentationsbearbeitungsrecht, IT-Gruppenmitgliedschaft und Inventar-Leserecht sind erforderlich.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $poolId = settingId($_POST['pool_id'] ?? null, true);
+            $link = $action === 'link_document_license_pool';
+            auditTransaction(
+                $db,
+                fn () => documentationChangeLicensePoolLink(
+                    $db, $documentId, $poolId, (int) $user['id'], $twoFactorComplete, $link
+                ),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $link ? 'documentation_license_pool_linked' : 'documentation_license_pool_unlinked',
+                    ['pool_id' => $poolId], $documentId, 'document', (string) $documentId
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $documentId . '&lizenzverknuepfung=1');
+        }
+        if (in_array($action, ['link_document_relation', 'unlink_document_relation'], true)) {
+            if (!$documentationModuleAvailable || !documentationRelationsAvailable($db)) {
+                http_response_code(503);
+                exit('Dokumentverknüpfungen sind noch nicht eingerichtet.');
+            }
+            if (!$canManageDocumentation) {
+                http_response_code(403);
+                exit('Dokumentationsbearbeitungsrecht und IT-Gruppenmitgliedschaft sind erforderlich.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $relatedId = settingId($_POST['related_id'] ?? null, true);
+            $link = $action === 'link_document_relation';
+            auditTransaction(
+                $db,
+                fn () => documentationChangeRelation(
+                    $db, $documentId, $relatedId, (int) $user['id'], $twoFactorComplete, $link
+                ),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $link ? 'documentation_relation_linked' : 'documentation_relation_unlinked',
+                    ['related_document_id' => $relatedId], $documentId, 'document', (string) $documentId
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $documentId . '&dokumentverknuepfung=1');
+        }
+        if (in_array($action, ['link_document_ticket', 'unlink_document_ticket'], true)) {
+            if (!$documentationModuleAvailable || !$ticketModuleAvailable || !documentationTicketLinksAvailable($db)) {
+                http_response_code(503);
+                exit('Dokument-Ticketverknüpfungen sind noch nicht eingerichtet.');
+            }
+            if (!$canManageDocumentation || !$canManageTickets) {
+                http_response_code(403);
+                exit('Dokumentationsbearbeitungsrecht, IT-Gruppenmitgliedschaft und Ticketrecht sind erforderlich.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $ticketId = settingId($_POST['ticket_id'] ?? null, true);
+            $link = $action === 'link_document_ticket';
+            auditTransaction(
+                $db,
+                fn () => documentationChangeTicketLink(
+                    $db, $documentId, $ticketId, (int) $user['id'], $twoFactorComplete, $link
+                ),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $link ? 'documentation_ticket_linked' : 'documentation_ticket_unlinked',
+                    ['ticket_id' => $ticketId], $documentId, 'document', (string) $documentId
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $documentId . '&ticketverknuepfung=1');
+        }
+        if (in_array($action, ['link_document_device', 'unlink_document_device'], true)) {
+            if (!$documentationModuleAvailable || !documentationDeviceLinksAvailable($db)) {
+                http_response_code(503);
+                exit('Dokument-Geräteverknüpfungen sind noch nicht eingerichtet.');
+            }
+            if (!$canManageDocumentation || !$canReadInventory) {
+                http_response_code(403);
+                exit('Dokumentationsbearbeitungsrecht, IT-Gruppenmitgliedschaft und Inventar-Leserecht sind erforderlich.');
+            }
+            $documentId = settingId($_POST['document_id'] ?? null, true);
+            $deviceId = settingId($_POST['device_id'] ?? null, true);
+            $link = $action === 'link_document_device';
+            auditTransaction(
+                $db,
+                fn () => documentationChangeDeviceLink(
+                    $db, $documentId, $deviceId, (int) $user['id'], $twoFactorComplete, $link
+                ),
+                fn () => auditAppendEvent(
+                    $db, (int) $user['id'],
+                    $link ? 'documentation_device_linked' : 'documentation_device_unlinked',
+                    ['device_id' => $deviceId], $documentId, 'document', (string) $documentId
+                )
+            );
+            redirectTo('/?dokumentation=1&dokument=' . $documentId . '&geraeteverknuepfung=1');
         }
         if (in_array($action, ['archive_documentation', 'unarchive_documentation'], true)) {
             if (!$documentationModuleAvailable) {
@@ -1601,6 +1731,16 @@ if (isset($_GET['dokumentation'])) {
         http_response_code(403);
         exit('Für die IT-Dokumentation ist eine IT-Gruppenmitgliedschaft erforderlich.');
     }
+    if (isset($_GET['druck'])) {
+        if ($_GET['druck'] !== '1' || !isset($_GET['dokument']) || isset($_GET['bearbeiten'])) {
+            http_response_code(400);
+            exit('Ungültige Druckansicht.');
+        }
+        if (!$twoFactorComplete) {
+            http_response_code(403);
+            exit('Für die Druck- und PDF-Ausgabe ist eine abgeschlossene 2FA erforderlich.');
+        }
+    }
 }
 if (isset($_GET['lizenzexport'])) {
     if ($user === null) {
@@ -1668,6 +1808,29 @@ $documentationDocument = null;
 $documentationSelectedVersion = null;
 $documentationVersions = [];
 $documentationEditMode = false;
+$documentationDeviceLinksAvailable = false;
+$documentationDeviceLinks = [];
+$documentationDeviceOptions = [];
+$documentationLicensePoolLinksAvailable = false;
+$documentationLicensePoolLinks = [];
+$documentationLicensePoolOptions = [];
+$documentationSoftwareProductLinksAvailable = false;
+$documentationSoftwareProductLinks = [];
+$documentationSoftwareProductOptions = [];
+$productDocumentationLinksAvailable = false;
+$productDocumentationByProduct = [];
+$licenseDocumentationLinksAvailable = false;
+$licenseDocumentationByPool = [];
+$deviceDocumentationLinksAvailable = false;
+$deviceDocumentationRows = [];
+$documentationTicketLinksAvailable = false;
+$documentationTicketLinks = [];
+$documentationTicketOptions = [];
+$ticketDocumentationLinksAvailable = false;
+$ticketDocumentationRows = [];
+$documentationRelationsAvailable = false;
+$documentationRelatedRows = [];
+$documentationRelatedOptions = [];
 if ($showLicenses && $user !== null && array_key_exists('license_key_search_result', $_SESSION)) {
     $searchResult = $_SESSION['license_key_search_result'];
     unset($_SESSION['license_key_search_result']);
@@ -1772,6 +1935,98 @@ if ($user !== null) {
                         );
                     }
                 }
+                if (isset($_GET['druck'])) {
+                    if ($documentationSelectedVersion === null) {
+                        $documentationSelectedVersion = documentationGetVersion(
+                            $db,
+                            $selectedDocumentId,
+                            (int) $documentationDocument['current_version'],
+                            (int) $user['id'],
+                            $twoFactorComplete
+                        );
+                        if ($documentationSelectedVersion['is_restricted']) {
+                            auditAppendEvent(
+                                $db, (int) $user['id'], 'documentation_version_read',
+                                ['version' => $documentationSelectedVersion['version_number']],
+                                $selectedDocumentId, 'document', (string) $selectedDocumentId
+                            );
+                        }
+                    }
+                    auditAppendEvent(
+                        $db, (int) $user['id'], 'documentation_print_viewed',
+                        ['version' => $documentationSelectedVersion['version_number']],
+                        $selectedDocumentId, 'document', (string) $selectedDocumentId
+                    );
+                    require dirname(__DIR__) . '/src/documentation-print.php';
+                    exit;
+                }
+                if (!$documentationEditMode && $canReadInventory) {
+                    $documentationDeviceLinksAvailable = documentationDeviceLinksAvailable($db);
+                    if ($documentationDeviceLinksAvailable) {
+                        $documentationDeviceLinks = documentationDeviceLinks(
+                            $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                        );
+                        if ($canManageDocumentation && $documentationDocument['archived_at'] === null) {
+                            $documentationDeviceOptions = documentationDeviceOptions($db, (int) $user['id']);
+                        }
+                    }
+                    if ($licenseCatalogAvailable) {
+                        $documentationLicensePoolLinksAvailable = documentationLicensePoolLinksAvailable($db);
+                        if ($documentationLicensePoolLinksAvailable) {
+                            $documentationLicensePoolLinks = documentationLicensePoolLinks(
+                                $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                            );
+                            if ($canManageDocumentation && $documentationDocument['archived_at'] === null) {
+                                $documentationLicensePoolOptions = documentationLicensePoolOptions($db, (int) $user['id']);
+                            }
+                        }
+                        $documentationSoftwareProductLinksAvailable = documentationSoftwareProductLinksAvailable($db);
+                        if ($documentationSoftwareProductLinksAvailable) {
+                            $documentationSoftwareProductLinks = documentationSoftwareProductLinks(
+                                $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                            );
+                            if ($canManageDocumentation && $documentationDocument['archived_at'] === null) {
+                                $documentationSoftwareProductOptions = documentationSoftwareProductOptions($db, (int) $user['id']);
+                            }
+                        }
+                    }
+                }
+                if (!$documentationEditMode && $canManageTickets) {
+                    $documentationTicketLinksAvailable = documentationTicketLinksAvailable($db);
+                    if ($documentationTicketLinksAvailable) {
+                        $documentationTicketLinks = documentationTicketLinks(
+                            $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                        );
+                        if ($canManageDocumentation && $documentationDocument['archived_at'] === null) {
+                            $documentationTicketOptions = documentationTicketOptions($db, (int) $user['id']);
+                        }
+                    }
+                }
+                if (!$documentationEditMode) {
+                    $documentationRelationsAvailable = documentationRelationsAvailable($db);
+                    if ($documentationRelationsAvailable) {
+                        $documentationRelatedRows = documentationRelatedDocuments(
+                            $db, $selectedDocumentId, (int) $user['id'], $twoFactorComplete
+                        );
+                        if ($canManageDocumentation && $documentationDocument['archived_at'] === null) {
+                            $relatedIds = array_map('intval', array_column($documentationRelatedRows, 'id'));
+                            $documentationRelatedOptions = array_filter(
+                                documentationRows($db, (int) $user['id'], $twoFactorComplete, ['status' => 'active']),
+                                static fn (array $item): bool => (int) $item['id'] !== $selectedDocumentId
+                                    && !in_array((int) $item['id'], $relatedIds, true)
+                            );
+                        }
+                        foreach (array_merge($documentationRelatedRows, $documentationRelatedOptions) as $relatedDocument) {
+                            if ($relatedDocument['is_restricted']) {
+                                auditAppendEvent(
+                                    $db, (int) $user['id'], 'documentation_read',
+                                    ['source' => 'document_related'],
+                                    (int) $relatedDocument['id'], 'document', (string) $relatedDocument['id']
+                                );
+                            }
+                        }
+                    }
+                }
             } elseif (isset($_GET['version'])) {
                 throw new InvalidArgumentException('Ungültige Dokumentfassung.');
             } else {
@@ -1820,6 +2075,23 @@ if ($user !== null) {
                     http_response_code(404);
                     exit('Das Ticket ist in der aktuellen Übersicht nicht vorhanden.');
                 }
+                if ($canReadDocumentation) {
+                    $ticketDocumentationLinksAvailable = documentationTicketLinksAvailable($db);
+                    if ($ticketDocumentationLinksAvailable) {
+                        $ticketDocumentationRows = documentationForTicket(
+                            $db, $ticketEditId, (int) $user['id'], $twoFactorComplete
+                        );
+                        foreach ($ticketDocumentationRows as $linkedDocument) {
+                            if ($linkedDocument['is_restricted']) {
+                                auditAppendEvent(
+                                    $db, (int) $user['id'], 'documentation_read',
+                                    ['source' => 'ticket_detail'],
+                                    (int) $linkedDocument['id'], 'document', (string) $linkedDocument['id']
+                                );
+                            }
+                        }
+                    }
+                }
             }
             $ticketIds = array_map(static fn (array $ticket): int => (int) $ticket['id'], $ticketRows);
             $ticketMessagesByTicket = ticketMessagesForTickets($db, $ticketIds);
@@ -1848,6 +2120,29 @@ if ($user !== null) {
             error_log('Geräte-Lizenzzuordnungen: ' . $exception->getMessage());
             http_response_code(503);
             exit('Die Geräte-Lizenzzuordnungen sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+        }
+    }
+    if ($device && $canReadDocumentation) {
+        try {
+            $deviceDocumentationLinksAvailable = documentationDeviceLinksAvailable($db);
+            if ($deviceDocumentationLinksAvailable) {
+                $deviceDocumentationRows = documentationForDevice(
+                    $db, (int) $device['id'], (int) $user['id'], $twoFactorComplete
+                );
+                foreach ($deviceDocumentationRows as $linkedDocument) {
+                    if ($linkedDocument['is_restricted']) {
+                        auditAppendEvent(
+                            $db, (int) $user['id'], 'documentation_read',
+                            ['source' => 'device_detail'],
+                            (int) $linkedDocument['id'], 'document', (string) $linkedDocument['id']
+                        );
+                    }
+                }
+            }
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Geräte-Dokumentverknüpfungen: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Die Geräte-Dokumentverknüpfungen sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
         }
     }
     if (isset($_GET['etiketten'])) {
@@ -1941,6 +2236,35 @@ if ($user !== null) {
                 exit;
             }
             $poolIds = array_map(static fn (array $pool): int => (int) $pool['id'], $licensePoolRows);
+            if ($canReadDocumentation) {
+                $licenseDocumentationLinksAvailable = documentationLicensePoolLinksAvailable($db);
+                if ($licenseDocumentationLinksAvailable) {
+                    foreach (documentationForLicensePools($db, $poolIds, (int) $user['id'], $twoFactorComplete) as $linkedDocument) {
+                        $licenseDocumentationByPool[(int) $linkedDocument['license_pool_id']][] = $linkedDocument;
+                        if ($linkedDocument['is_restricted']) {
+                            auditAppendEvent(
+                                $db, (int) $user['id'], 'documentation_read',
+                                ['source' => 'license_pool'],
+                                (int) $linkedDocument['id'], 'document', (string) $linkedDocument['id']
+                            );
+                        }
+                    }
+                    $productDocumentationLinksAvailable = documentationSoftwareProductLinksAvailable($db);
+                    if ($productDocumentationLinksAvailable) {
+                        $productIds = array_map(static fn (array $product): int => (int) $product['id'], $licenseProductRows);
+                        foreach (documentationForSoftwareProducts($db, $productIds, (int) $user['id'], $twoFactorComplete) as $linkedDocument) {
+                            $productDocumentationByProduct[(int) $linkedDocument['software_product_id']][] = $linkedDocument;
+                            if ($linkedDocument['is_restricted']) {
+                                auditAppendEvent(
+                                    $db, (int) $user['id'], 'documentation_read',
+                                    ['source' => 'software_product'],
+                                    (int) $linkedDocument['id'], 'document', (string) $linkedDocument['id']
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             if ($licenseExpiryRemindersAvailable) {
                 $licenseExpiryReminderSettingsByPool = licenseExpiryReminderSettings($db, $poolIds);
                 if ($canManageLicenses) {
@@ -2185,6 +2509,9 @@ Der QR-Code benötigt JavaScript. Alternativ den Schlüssel manuell eingeben.</d
 <?php endif ?>
 <?php if ($showTickets): ?>
 <h2>Interne Tickets</h2>
+<?php if (($ticketFilterValues['exact_id'] ?? null) !== null): ?>
+<p>Ansicht für Ticket #<?= (int) $ticketFilterValues['exact_id'] ?>. <a href="/?tickets=1">Alle Tickets anzeigen</a></p>
+<?php endif ?>
 <?php if (isset($_GET['kategorie'])): ?><p role="status">Ticketkategorie wurde <?= $_GET['kategorie'] === 'erstellt' ? 'erstellt' : 'gespeichert' ?>.</p><?php endif ?>
 <?php if (isset($_GET['erstellt'])): ?><p role="status">Ticket wurde erstellt.</p><?php endif ?>
 <?php if (isset($_GET['aktualisiert'])): ?><p role="status">Ticket wurde aktualisiert.</p><?php endif ?>
@@ -2307,10 +2634,26 @@ Zuständig: <?= h($ticket['assignee_name'] ?? 'Nicht zugewiesen') ?></p>
 <?php foreach ($ticketNotes as $message): ?><li><strong><?= h($message['author_name'] ?? 'Deaktiviertes Konto') ?></strong>
 <time><?= h($message['created_at']) ?></time><br><?= nl2br(h($message['body'])) ?></li><?php endforeach ?>
 </ul><?php endif ?>
+<?php if ($canReadDocumentation): ?>
+<section><h5>Verknüpfte Dokumente</h5>
+<?php if (!$ticketDocumentationLinksAvailable): ?>
+<p>Ticketverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php elseif ($ticketDocumentationRows === []): ?>
+<p>Keine zugänglichen Dokumente verknüpft.</p>
+<?php else: ?>
+<ul><?php foreach ($ticketDocumentationRows as $linkedDocument): ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $linkedDocument['id'] ?>"><?= h($linkedDocument['title']) ?></a>
+<?= $linkedDocument['archived_at'] !== null ? ' · Archiviert' : '' ?>
+<?= $linkedDocument['is_restricted'] ? ' · Eingeschränkt' : '' ?></li>
+<?php endforeach ?></ul><?php endif ?></section>
+<?php endif ?>
 <?php if (in_array($ticket['status'], TICKET_EDITABLE_STATUSES, true)): ?>
 <form method="post" action="/?tickets=1">
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="update_ticket">
 <input type="hidden" name="ticket_id" value="<?= (int) $ticket['id'] ?>">
+<?php if (($ticketFilterValues['exact_id'] ?? null) !== null): ?>
+<input type="hidden" name="ticket_exact" value="<?= (int) $ticketFilterValues['exact_id'] ?>">
+<?php endif ?>
 <label>Status <select name="status"><?php foreach (TICKET_EDITABLE_STATUSES as $key): $label = TICKET_STATUSES[$key]; ?>
 <option value="<?= h($key) ?>" <?= $ticket['status'] === $key ? 'selected' : '' ?>><?= h($label) ?></option>
 <?php endforeach ?></select></label>
@@ -2332,6 +2675,9 @@ Zuständig: <?= h($ticket['assignee_name'] ?? 'Nicht zugewiesen') ?></p>
 <?php if (isset($_GET['gespeichert'])): ?><p role="status">Eine neue Dokumentfassung wurde gespeichert.</p><?php endif ?>
 <?php if (isset($_GET['wiederhergestellt'])): ?><p role="status">Die ausgewählte Fassung wurde als neue Version wiederhergestellt.</p><?php endif ?>
 <?php if (isset($_GET['geprueft'])): ?><p role="status">Die Prüfung wurde bestätigt; der neue Prüftermin ist gespeichert.</p><?php endif ?>
+<?php if (isset($_GET['geraeteverknuepfung'])): ?><p role="status">Die Geräteverknüpfung wurde aktualisiert.</p><?php endif ?>
+<?php if (isset($_GET['ticketverknuepfung'])): ?><p role="status">Die Ticketverknüpfung wurde aktualisiert.</p><?php endif ?>
+<?php if (isset($_GET['dokumentverknuepfung'])): ?><p role="status">Die Dokumentverknüpfung wurde aktualisiert.</p><?php endif ?>
 <?php if (isset($_GET['archiviert'])): ?><p role="status">Das Dokument wurde archiviert. Fassungen und Verknüpfungen bleiben erhalten.</p><?php endif ?>
 <?php if (isset($_GET['reaktiviert'])): ?><p role="status">Das Dokument wurde aus dem Archiv wiederhergestellt.</p><?php endif ?>
 <?php if ($documentationDocument !== null): ?>
@@ -2347,6 +2693,9 @@ Zuständig: <?= h($ticket['assignee_name'] ?? 'Nicht zugewiesen') ?></p>
 <p><?= h((string) $documentationSelectedVersion['created_at']) ?>
  · <?= h($documentationSelectedVersion['author_name'] ?? 'Deaktiviertes Konto') ?>
  · <?= $documentationSelectedVersion['is_restricted'] ? 'Eingeschränkt' : 'IT-intern' ?></p>
+<?php if ($twoFactorComplete): ?>
+<p><a class="button" href="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>&amp;version=<?= (int) $documentationSelectedVersion['version_number'] ?>&amp;druck=1">Fassung drucken / als PDF speichern</a></p>
+<?php endif ?>
 <pre><?= h($documentationSelectedVersion['markdown_content']) ?></pre></article>
 <?php endif ?>
 <article>
@@ -2356,6 +2705,11 @@ Zuständig: <?= h($ticket['assignee_name'] ?? 'Nicht zugewiesen') ?></p>
  · Verantwortlich: <?= h($documentationDocument['responsible_name'] ?? 'Nicht verfügbar') ?>
  · Nächste Prüfung: <?= h((string) $documentationDocument['next_review_on']) ?>
  · Version <?= (int) $documentationDocument['current_version'] ?></p>
+<?php if ($twoFactorComplete): ?>
+<p><a class="button" href="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>&amp;druck=1">Aktuelle Fassung drucken / als PDF speichern</a></p>
+<?php else: ?>
+<p>Für die Druck- und PDF-Ausgabe ist eine abgeschlossene 2FA erforderlich.</p>
+<?php endif ?>
 <?php if ($documentationDocument['archived_at'] !== null): ?>
 <p role="status">Archiviert am <?= h((new DateTimeImmutable($documentationDocument['archived_at']))->format('d.m.Y')) ?>. Das Dokument ist schreibgeschützt.</p>
 <?php if ($canManageDocumentation): ?>
@@ -2384,6 +2738,166 @@ value="<?= h($suggestedReviewDate) ?>" required></label>
 <button>Prüfung bestätigen</button></form>
 <?php endif ?>
 </article>
+<?php if ($canReadInventory): ?>
+<section><h3>Verknüpfte Geräte und Zubehör</h3>
+<?php if (!$documentationDeviceLinksAvailable): ?>
+<p>Geräteverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<?php if ($documentationDeviceLinks === []): ?><p>Keine Inventarobjekte verknüpft.</p><?php else: ?>
+<ul><?php foreach ($documentationDeviceLinks as $linkedDevice): ?>
+<li><a href="/?id=<?= (int) $linkedDevice['id'] ?>"><?= h($linkedDevice['inventory_number']) ?></a>
+<?= $linkedDevice['designation'] !== '' ? ' – ' . h($linkedDevice['designation']) : '' ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unlink_document_device">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="device_id" value="<?= (int) $linkedDevice['id'] ?>">
+<button>Verknüpfung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null): ?>
+<?php $linkedDeviceIds = array_map('intval', array_column($documentationDeviceLinks, 'id')); ?>
+<?php $availableDevices = array_filter($documentationDeviceOptions, static fn (array $item): bool =>
+    !in_array((int) $item['id'], $linkedDeviceIds, true)); ?>
+<?php if ($availableDevices !== []): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="link_document_device">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<label>Gerät oder Zubehör <select name="device_id" required>
+<option value="" selected disabled>Bitte auswählen</option>
+<?php foreach ($availableDevices as $item): ?>
+<option value="<?= (int) $item['id'] ?>"><?= h($item['inventory_number'] . ' – ' . $item['designation']) ?></option>
+<?php endforeach ?></select></label>
+<button>Gerät verknüpfen</button></form>
+<?php endif ?>
+<?php endif ?>
+<?php endif ?></section>
+<?php endif ?>
+<?php if ($canReadInventory && $licenseCatalogAvailable): ?>
+<section><h3>Verknüpfte Lizenzbestände</h3>
+<?php if (!$documentationLicensePoolLinksAvailable): ?>
+<p>Lizenzverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<?php if ($documentationLicensePoolLinks === []): ?><p>Keine Lizenzbestände verknüpft.</p><?php else: ?>
+<ul><?php foreach ($documentationLicensePoolLinks as $linkedPool): ?>
+<li><a href="/?lizenzen=1#license-pool-<?= (int) $linkedPool['id'] ?>">#<?= (int) $linkedPool['id'] ?> –
+<?= h($linkedPool['product_name'] . ($linkedPool['publisher'] !== '' ? ' – ' . $linkedPool['publisher'] : '')) ?></a>
+ · <?= h(licenseModelLabels()[$linkedPool['license_model']] ?? $linkedPool['license_model']) ?>
+<?= $linkedPool['status'] !== 'active' ? ' · ' . h(licenseStatusLabels()[$linkedPool['status']]) : '' ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null && $linkedPool['status'] !== 'archived'): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unlink_document_license_pool">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="pool_id" value="<?= (int) $linkedPool['id'] ?>">
+<button>Verknüpfung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null): ?>
+<?php $linkedPoolIds = array_map('intval', array_column($documentationLicensePoolLinks, 'id')); ?>
+<?php $availablePools = array_filter($documentationLicensePoolOptions, static fn (array $item): bool =>
+    !in_array((int) $item['id'], $linkedPoolIds, true)); ?>
+<?php if ($availablePools !== []): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="link_document_license_pool">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<label>Lizenzbestand <select name="pool_id" required><option value="" selected disabled>Bitte auswählen</option>
+<?php foreach ($availablePools as $item): ?>
+<option value="<?= (int) $item['id'] ?>">#<?= (int) $item['id'] ?> – <?= h($item['product_name'] . ($item['publisher'] !== '' ? ' – ' . $item['publisher'] : '')) ?>
+ · <?= h(licenseModelLabels()[$item['license_model']] ?? $item['license_model']) ?>
+<?= $item['status'] === 'disabled' ? ' · ' . h(licenseStatusLabels()['disabled']) : '' ?></option>
+<?php endforeach ?></select></label>
+<button>Lizenzbestand verknüpfen</button></form>
+<?php endif ?><?php endif ?><?php endif ?></section>
+<?php endif ?>
+<?php if ($canReadInventory && $licenseCatalogAvailable): ?>
+<section><h3>Verknüpfte Softwareprodukte</h3>
+<?php if (!$documentationSoftwareProductLinksAvailable): ?>
+<p>Softwareproduktverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<?php if ($documentationSoftwareProductLinks === []): ?><p>Keine Softwareprodukte verknüpft.</p><?php else: ?>
+<ul><?php foreach ($documentationSoftwareProductLinks as $linkedProduct): ?>
+<li><a href="/?lizenzen=1#software-product-<?= (int) $linkedProduct['id'] ?>"><?= h($linkedProduct['name'] . ($linkedProduct['publisher'] !== '' ? ' – ' . $linkedProduct['publisher'] : '')) ?></a>
+<?= !$linkedProduct['active'] ? ' · Inaktiv' : '' ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unlink_document_software_product">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="product_id" value="<?= (int) $linkedProduct['id'] ?>">
+<button>Verknüpfung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null): ?>
+<?php $linkedProductIds = array_map('intval', array_column($documentationSoftwareProductLinks, 'id')); ?>
+<?php $availableProducts = array_filter($documentationSoftwareProductOptions, static fn (array $item): bool =>
+    !in_array((int) $item['id'], $linkedProductIds, true)); ?>
+<?php if ($availableProducts !== []): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="link_document_software_product">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<label>Softwareprodukt <select name="product_id" required><option value="" selected disabled>Bitte auswählen</option>
+<?php foreach ($availableProducts as $item): ?>
+<option value="<?= (int) $item['id'] ?>"><?= h($item['name'] . ($item['publisher'] !== '' ? ' – ' . $item['publisher'] : '')) ?>
+<?= !$item['active'] ? ' · Inaktiv' : '' ?></option>
+<?php endforeach ?></select></label>
+<button>Softwareprodukt verknüpfen</button></form>
+<?php endif ?><?php endif ?><?php endif ?></section>
+<?php endif ?>
+<?php if ($canManageTickets): ?>
+<section><h3>Verknüpfte Tickets</h3>
+<?php if (!$documentationTicketLinksAvailable): ?>
+<p>Ticketverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<?php if ($documentationTicketLinks === []): ?><p>Keine Tickets verknüpft.</p><?php else: ?>
+<ul><?php foreach ($documentationTicketLinks as $linkedTicket): ?>
+<li><a href="/?tickets=1&amp;ticket_exact=<?= (int) $linkedTicket['id'] ?>&amp;ticket_edit=<?= (int) $linkedTicket['id'] ?>#ticket-details">#<?= (int) $linkedTicket['id'] ?> – <?= h($linkedTicket['subject']) ?></a>
+ · <?= h(TICKET_STATUSES[$linkedTicket['status']] ?? $linkedTicket['status']) ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null
+    && in_array($linkedTicket['status'], TICKET_EDITABLE_STATUSES, true)): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unlink_document_ticket">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="ticket_id" value="<?= (int) $linkedTicket['id'] ?>">
+<button>Verknüpfung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null): ?>
+<?php $linkedTicketIds = array_map('intval', array_column($documentationTicketLinks, 'id')); ?>
+<?php $availableTickets = array_filter($documentationTicketOptions, static fn (array $item): bool =>
+    !in_array((int) $item['id'], $linkedTicketIds, true)); ?>
+<?php if ($availableTickets !== []): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="link_document_ticket">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<label>Ticket <select name="ticket_id" required><option value="" selected disabled>Bitte auswählen</option>
+<?php foreach ($availableTickets as $item): ?>
+<option value="<?= (int) $item['id'] ?>">#<?= (int) $item['id'] ?> – <?= h($item['subject']) ?></option>
+<?php endforeach ?></select></label>
+<button>Ticket verknüpfen</button></form>
+<?php endif ?><?php endif ?><?php endif ?></section>
+<?php endif ?>
+<section><h3>Verknüpfte Dokumente</h3>
+<?php if (!$documentationRelationsAvailable): ?>
+<p>Dokumentverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<?php if ($documentationRelatedRows === []): ?><p>Keine zugänglichen Dokumente verknüpft.</p><?php else: ?>
+<ul><?php foreach ($documentationRelatedRows as $relatedDocument): ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $relatedDocument['id'] ?>"><?= h($relatedDocument['title']) ?></a>
+<?= $relatedDocument['archived_at'] !== null ? ' · Archiviert' : '' ?>
+<?= $relatedDocument['is_restricted'] ? ' · Eingeschränkt' : '' ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null
+    && $relatedDocument['archived_at'] === null): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="unlink_document_relation">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="related_id" value="<?= (int) $relatedDocument['id'] ?>">
+<button>Verknüpfung entfernen</button></form>
+<?php endif ?></li><?php endforeach ?></ul><?php endif ?>
+<?php if ($canManageDocumentation && $documentationDocument['archived_at'] === null && $documentationRelatedOptions !== []): ?>
+<form method="post" action="/?dokumentation=1&amp;dokument=<?= (int) $documentationDocument['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="link_document_relation">
+<input type="hidden" name="document_id" value="<?= (int) $documentationDocument['id'] ?>">
+<label>Dokument <select name="related_id" required><option value="" selected disabled>Bitte auswählen</option>
+<?php foreach ($documentationRelatedOptions as $item): ?>
+<option value="<?= (int) $item['id'] ?>"><?= h($item['title']) ?><?= $item['is_restricted'] ? ' · Eingeschränkt' : '' ?></option>
+<?php endforeach ?></select></label>
+<button>Dokument verknüpfen</button></form>
+<?php endif ?><?php endif ?></section>
 <?php else: ?>
 <h3>Dokument bearbeiten</h3>
 <?php endif ?>
@@ -2678,6 +3192,19 @@ steigen. Gekauft sind <?= $licenseAssignmentWarning->quantity ?> Plätze.</p>
 <td><?= $pool['purchase_price'] === null ? '—' : h(number_format((float) $pool['purchase_price'], 2, ',', '.')) ?></td>
 <td><?= h($pool['contract_reference']) ?></td><td>
 <?php $poolPeriods = $licensePeriodsByPool[(int) $pool['id']] ?? []; ?>
+<?php if ($canReadDocumentation): ?>
+<details><summary>Verknüpfte Dokumente</summary>
+<?php if (!$licenseDocumentationLinksAvailable): ?>
+<p>Dokumentverknüpfungen sind noch nicht eingerichtet.</p>
+<?php elseif (($licenseDocumentationByPool[(int) $pool['id']] ?? []) === []): ?>
+<p>Keine zugänglichen Dokumente verknüpft.</p>
+<?php else: ?><ul>
+<?php foreach ($licenseDocumentationByPool[(int) $pool['id']] as $linkedDocument): ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $linkedDocument['id'] ?>"><?= h($linkedDocument['title']) ?></a>
+<?= $linkedDocument['archived_at'] !== null ? ' · Archiviert' : '' ?>
+<?= $linkedDocument['is_restricted'] ? ' · Eingeschränkt' : '' ?></li>
+<?php endforeach ?></ul><?php endif ?></details>
+<?php endif ?>
 <?php if ($licenseExpiryRemindersAvailable && $canManageLicenses): ?>
 <details><summary>Ablaufhinweis<?= $poolReminder === null ? ' einrichten' : ' bearbeiten' ?></summary>
 <p>Der Hinweis erscheint im Dashboard der ausgewählten aktiven Konten mit Inventar-Leserecht. Es wird keine E-Mail versendet.</p>
@@ -2872,10 +3399,23 @@ value="<?= $poolConcurrentUsage === null ? '' : (int) $poolConcurrentUsage['usag
 <label>Notizen <textarea name="product_notes" maxlength="2000"></textarea></label>
 <label><input type="checkbox" name="active" value="1" checked> Aktiv</label><button>Produkt anlegen</button></form>
 <?php endif ?>
+<?php if (!$canManageLicenses): ?><h3>Softwareprodukte</h3><?php endif ?>
 <div class="table-wrap"><table><thead><tr><th>Produkt</th><th>Herausgeber</th><th>Status</th>
+<?php if ($canReadDocumentation): ?><th>Dokumente</th><?php endif ?>
 <?php if ($canManageLicenses): ?><th>Verwaltung</th><?php endif ?></tr></thead><tbody>
 <?php foreach ($licenseProductRows as $product): ?>
-<tr><td><?= h($product['name']) ?></td><td><?= h($product['publisher']) ?></td><td><?= $product['active'] ? 'Aktiv' : 'Inaktiv' ?></td>
+<tr id="software-product-<?= (int) $product['id'] ?>"><td><?= h($product['name']) ?></td><td><?= h($product['publisher']) ?></td><td><?= $product['active'] ? 'Aktiv' : 'Inaktiv' ?></td>
+<?php if ($canReadDocumentation): ?><td>
+<?php if (!$productDocumentationLinksAvailable): ?>
+<span>Dokumentverknüpfungen sind noch nicht eingerichtet.</span>
+<?php elseif (($productDocumentationByProduct[(int) $product['id']] ?? []) === []): ?>
+<span>Keine zugänglichen Dokumente.</span>
+<?php else: ?><ul>
+<?php foreach ($productDocumentationByProduct[(int) $product['id']] as $linkedDocument): ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $linkedDocument['id'] ?>"><?= h($linkedDocument['title']) ?></a>
+<?= $linkedDocument['archived_at'] !== null ? ' · Archiviert' : '' ?>
+<?= $linkedDocument['is_restricted'] ? ' · Eingeschränkt' : '' ?></li>
+<?php endforeach ?></ul><?php endif ?></td><?php endif ?>
 <?php if ($canManageLicenses): ?><td><details><summary>Bearbeiten</summary><form method="post" action="/?lizenzen=1">
 <input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_license_product">
 <input type="hidden" name="product_id" value="<?= h((string) $product['id']) ?>">
@@ -3348,6 +3888,20 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?= h(licenseStatusLabels()[$deviceLicense['status']]) ?>)</li>
 <?php endforeach ?></ul><?php endif ?>
 <a href="/?lizenzen=1">Zur Lizenzübersicht</a>
+<?php endif ?>
+<?php if ($device && $canReadDocumentation): ?>
+<section><h3>Verknüpfte Dokumente</h3>
+<?php if (!$deviceDocumentationLinksAvailable): ?>
+<p>Geräteverknüpfungen sind noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php elseif ($deviceDocumentationRows === []): ?>
+<p>Keine zugänglichen Dokumente verknüpft.</p>
+<?php else: ?>
+<ul><?php foreach ($deviceDocumentationRows as $linkedDocument): ?>
+<li><a href="/?dokumentation=1&amp;dokument=<?= (int) $linkedDocument['id'] ?>"><?= h($linkedDocument['title']) ?></a>
+<?= $linkedDocument['archived_at'] !== null ? ' · Archiviert' : '' ?>
+<?= $linkedDocument['is_restricted'] ? ' · Eingeschränkt' : '' ?></li>
+<?php endforeach ?></ul>
+<?php endif ?></section>
 <?php endif ?>
 <?php if ($showInventory): ?>
 <?php $overviewFields = [

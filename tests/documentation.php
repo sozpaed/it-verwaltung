@@ -44,8 +44,37 @@ expectDocumentation(!documentationValues($unrestricted)['is_restricted'],
 expectDocumentation(in_array('documentation_read', AUDIT_EVENT_TYPES, true)
     && in_array('documentation_version_read', AUDIT_EVENT_TYPES, true)
     && in_array('documentation_archived', AUDIT_EVENT_TYPES, true)
-    && in_array('documentation_unarchived', AUDIT_EVENT_TYPES, true),
+    && in_array('documentation_unarchived', AUDIT_EVENT_TYPES, true)
+    && in_array('documentation_print_viewed', AUDIT_EVENT_TYPES, true),
     'Dokumentzugriffe oder Archivierungsereignisse fehlen im Audit-Eventkatalog.');
+
+function h(string $value): string
+{
+    return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+$documentationDocument = ['id' => 17, 'archived_at' => '2026-01-01'];
+$documentationSelectedVersion = [
+    'title' => 'Fassung <alt>',
+    'document_type' => 'work_instruction',
+    'is_restricted' => true,
+    'version_number' => 2,
+    'created_at' => '2026-12-01 10:00:00',
+    'author_name' => 'IT & Team',
+    'next_review_on' => '2027-01-15',
+    'markdown_content' => "# Inhalt\n\n<script>alert('x')</script>",
+];
+ob_start();
+require dirname(__DIR__) . '/src/documentation-print.php';
+$printHtml = ob_get_clean();
+expectDocumentation(is_string($printHtml)
+    && str_contains($printHtml, 'Fassung &lt;alt&gt;')
+    && str_contains($printHtml, 'Version 2')
+    && str_contains($printHtml, 'Archiviertes Dokument')
+    && str_contains($printHtml, 'IT &amp; Team')
+    && str_contains($printHtml, '&lt;script&gt;')
+    && !str_contains($printHtml, '<script>'),
+    'Die Druckansicht zeigt die ausgewählte Fassung nicht sicher an.');
 
 $filters = documentationFilterValues([
     'dokumentation_suche' => 'Router 100%',

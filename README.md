@@ -126,9 +126,24 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
   Titel und Markdown-Inhalt und filtert nach Dokumenttyp, Prüffälligkeit und
   Archivstatus. Berechtigte können Dokumente reversibel archivieren und
   wiederherstellen; Fassungen bleiben erhalten und archivierte Dokumente sind
-  schreibgeschützt. Die Zielgruppe ist derzeit fest auf IT begrenzt.
-  Beziehungen zu Inventar/Lizenzen/Tickets, PDF-Ausgabe und endgültige Löschung
-  sind noch nicht umgesetzt.
+  schreibgeschützt. Für einzelne Fassungen gibt es eine Druckansicht, in der
+  der Browser auch „Als PDF speichern“ anbieten kann. Sie erfordert
+  abgeschlossene 2FA und wird protokolliert; Markdown erscheint wie in der
+  Anwendung als Text. Ein Protokolleintrag belegt das Öffnen der Druckansicht,
+  nicht die tatsächliche Ausgabe. Gespeicherte PDFs und Ausdrucke müssen
+  entsprechend der Dokumenteinstufung geschützt werden. Dokumente können mit
+  Geräten und Zubehör verknüpft werden; Anzeige und Änderung benötigen auch
+  Inventar-Leserecht. In der Geräteansicht erscheinen nur Dokumente, die das
+  Konto lesen darf; archivierte Dokumente sind gekennzeichnet und behalten ihre
+  Verknüpfungen. Dokumente können außerdem mit internen Tickets verknüpft
+  werden; dafür ist zusätzlich das Ticketrecht erforderlich. Die Ticketansicht
+  zeigt nur zugängliche Dokumente. Archivierte Dokumente sowie deaktivierte
+  und archivierte Tickets behalten ihre Verknüpfungen unverändert.
+  Dokumente können außerdem gegenseitig verknüpft werden; angezeigt werden nur
+  zugängliche Ziele. Archivierte Dokumente behalten ihre Verknüpfungen und
+  verhindern Änderungen daran. Die Zielgruppe ist derzeit fest auf IT begrenzt.
+  Beziehungen zu Lizenzen, eine eigenständige serverseitige
+  PDF-Erzeugung und endgültige Löschung sind noch nicht umgesetzt.
 - Über das Profilmenü oben rechts können angemeldete Benutzer ihr Passwort
   unter Angabe des bisherigen Passworts ändern oder sich abmelden. Nach einer
   Passwortänderung werden andere Sitzungen beim nächsten Aufruf abgemeldet.
@@ -663,7 +678,44 @@ Dokumententabelle enthält bereits den Archivzeitpunkt; für die reversible
 Dokumentarchivierung ist keine zusätzliche Migration erforderlich.
 Die Dokumentansichten, Markdown-Verwaltung, geschützte Versionshistorie,
 Prüfhinweise, Suche/Filter sowie Archivierung und Wiederherstellung sind
-implementiert. Beziehungen, PDF-Ausgabe und endgültige Löschung bleiben offen.
+implementiert. Die Druckansicht ermöglicht über den Browser auch das Speichern
+als PDF; serverseitige PDF-Erzeugung und endgültige Löschung bleiben offen.
+Geräteverknüpfungen sind vorbereitet; für bestehende Datenbanken nach Backup
+und Stilllegen aller Schreiber
+`php bin\migrate-document-device-links.php --wartungsmodus-bestaetigt`
+ausführen. Ohne die Migration bleibt nur diese Funktion deaktiviert.
+Für Ticketverknüpfungen nach Backup und Stilllegen aller Schreiber
+`php bin\migrate-document-ticket-links.php --wartungsmodus-bestaetigt`
+ausführen; Dokumentations- und Ticketmodul müssen bereits eingerichtet sein.
+Die Migration wurde in `itdoku_dev` ausgeführt, nicht auf dem Hosting oder
+in einer Produktivdatenbank.
+Beim endgültigen Löschen eines Tickets entfernt der Fremdschlüssel dessen
+Dokumentverknüpfungen; automatische Ticketlöschung ist nicht implementiert.
+Für gegenseitige Dokumentverknüpfungen nach Backup und Stilllegen aller
+Schreiber `php bin\migrate-document-relations.php --wartungsmodus-bestaetigt`
+ausführen. Diese Migration wurde in `itdoku_dev` ausgeführt, nicht auf dem
+Hosting oder in einer Produktivdatenbank.
+Für Verknüpfungen zu Lizenzbeständen nach aktuellem Backup und Stilllegen
+aller Schreiber `php bin\migrate-document-license-pool-links.php
+--wartungsmodus-bestaetigt` ausführen. Dokumentationsmodul und Lizenzkatalog
+müssen bereits eingerichtet sein. Die Migration wurde in `itdoku_dev`
+ausgeführt, nicht auf dem Hosting oder in einer Produktivdatenbank.
+Die Anzeige benötigt Dokument- und Inventar-Leserechte,
+Änderungen zusätzlich das Dokumentationsbearbeitungsrecht; bei eingeschränkten
+Dokumenten gelten das separate Leserecht und 2FA. Archivierte Dokumente und
+Bestände behalten ihre Verknüpfungen schreibgeschützt; stillgelegte Bestände
+bleiben verknüpfbar. Lizenzschlüssel werden nicht angezeigt. Direkte
+Verknüpfungen zu Softwareprodukten benötigen nach aktuellem Backup und
+Stilllegen aller Schreiber zusätzlich
+`php bin\migrate-document-software-product-links.php --wartungsmodus-bestaetigt`.
+Diese Migration wurde in `itdoku_dev` ausgeführt, nicht auf dem Hosting oder
+in einer Produktivdatenbank. Es gelten dieselben
+Dokument- und Lizenzmetadaten-Leserechte; Änderungen erfordern das
+Dokumentationsbearbeitungsrecht. Auch inaktive Softwareprodukte bleiben
+verknüpfbar und werden entsprechend gekennzeichnet. Bei archivierten
+Dokumenten bleiben Verknüpfungen erhalten und sind schreibgeschützt.
+Die Fremdschlüssel verhindern eine ungeregelte Löschung verknüpfter Geräte
+oder Dokumente; ein abgestimmter Löschablauf ist noch nicht umgesetzt.
 Der Inventarnummerntest prüft die vorbereiteten Format- und Vergaberegeln
 unabhängig von der Datenbank.
 Zusätzliche Datenbanktests in `tests\two-factor.php` und `tests\audit.php`
@@ -685,7 +737,8 @@ Ticketmigration; alle Testdaten werden transaktional zurückgerollt. Aufruf:
 `tests\documentation-database.php` prüft Berechtigungsgrenzen, Versionshistorie,
 Wiederherstellung, Archivierung und erneute Aktivierung, 14-Tage-Prüfhinweise
 und die Bestätigung durch die verantwortliche Person in derselben isolierten
-Testdatenbank. Der DB-Test benötigt beide Dokumentationsmigrationen und rollt
+Testdatenbank. Geräteverknüpfungen werden geprüft, wenn ihre Migration
+vorhanden ist. Der DB-Test benötigt beide Dokumentationsmigrationen und rollt
 alle Testdaten zurück.
 Das aktuelle Schema enthält Tabellen für die Nummernhistorie. Bei bestehenden
 Datenbanken vor der Migration ein Backup erstellen und die Anwendung sowie alle
@@ -752,7 +805,10 @@ denselben Audit-Schlüssel wie der Testserver verwenden. Für die
 Lizenzschlüsseltests benötigt der Testserver zusätzlich eine eigene,
 zufällig erzeugte Testkonfiguration für `ITDOKU_LICENSE_KEY_ACTIVE_VERSION`
 und `ITDOKU_LICENSE_KEY_V1`. Der Test prüft Speicherung, Zugriffsschutz,
-Antwort-Header, Widerruf und Protokollierung über HTTP.
+Antwort-Header, Widerruf und Protokollierung über HTTP. Er prüft außerdem
+Zugriffsschutz, Fassungswahl und Protokollierung der Dokument-Druckansicht
+sowie Geräte-, Ticket- und Dokumentverknüpfungen und deren Berechtigungen
+und Archivierung, einschließlich Lizenzbestands- und Softwareproduktverknüpfungen.
 Die Tests `tests\inventory-expansion.php`, `tests\inventory-expansion-commit.php`
 und `tests\inventory-lock.php` benötigen ein initialisiertes Schema und ein
 leeres Inventar in der isolierten Testdatenbank. Der Commit-Test benötigt

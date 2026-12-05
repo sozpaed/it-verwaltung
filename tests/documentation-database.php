@@ -81,6 +81,7 @@ try {
     $restrictedInput = $publicInput;
     $restrictedInput['title'] = 'Eingeschränkt ' . $suffix;
     $restrictedInput['is_restricted'] = '1';
+    $restrictedInput['markdown_content'] = 'Vertraulicher Testinhalt.';
     $restricted = documentationCreate($database, $manager, true, $restrictedInput);
     $publicSearch = documentationRows($database, $manager, true, documentationFilterValues([
         'dokumentation_suche' => 'Nur intern',
@@ -225,7 +226,7 @@ try {
     expectDocumentationDatabaseException(InvalidArgumentException::class,
         fn () => documentationRestoreVersion($database, $public['id'], 1, $manager, false));
     expectDocumentationDatabaseException(RuntimeException::class,
-        fn () => documentationSetArchived($database, $public['id'], $editor, false, true));
+        fn () => documentationSetArchived($database, $public['id'], $reviewer, false, true));
 
     $unarchived = documentationSetArchived($database, $public['id'], $manager, false, false);
     $restoredDocument = documentationGet($database, $public['id'], $manager, false);
@@ -258,6 +259,336 @@ try {
     ));
     expectDocumentationDatabase(in_array($archivedReviewDocument['id'], $activeReminderIds, true),
         'Wiederhergestellte Dokumente erscheinen nicht wieder in den Prüfhinweisen.');
+
+    if (documentationDeviceLinksAvailable($database)) {
+        $deviceManager = createUser($database, 'doc-device-manager-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', true, false, false, false, false, true, true);
+        $deviceReader = createUser($database, 'doc-device-reader-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', true);
+        $membership->execute([$deviceManager]);
+        $membership->execute([$deviceReader]);
+        $device = $database->prepare(
+            "INSERT INTO devices (inventory_number, designation, category, model, location, device_condition, notes)
+             VALUES (?, ?, '', '', '', '', '')"
+        );
+        $device->execute(['test-doc-' . $suffix, 'Testgerät']);
+        $deviceId = (int) $database->lastInsertId();
+        documentationChangeDeviceLink($database, $public['id'], $deviceId, $deviceManager, true, true);
+        $links = documentationDeviceLinks($database, $public['id'], $deviceReader, false);
+        expectDocumentationDatabase(count($links) === 1 && (int) $links[0]['id'] === $deviceId,
+            'Die Geräteverknüpfung wird berechtigten Lesenden nicht angezeigt.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationDeviceLinks($database, $public['id'], $manager, true));
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationChangeDeviceLink($database, $public['id'], $deviceId, $deviceReader, false, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeDeviceLink($database, $public['id'], $deviceId, $deviceManager, true, true));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeDeviceLink($database, $restricted['id'], $deviceId, $deviceManager, false, true));
+        documentationChangeDeviceLink($database, $restricted['id'], $deviceId, $deviceManager, true, true);
+        $visibleDocuments = array_map('intval', array_column(
+            documentationForDevice($database, $deviceId, $deviceReader, true), 'id'
+        ));
+        expectDocumentationDatabase($visibleDocuments === [$public['id']],
+            'Die Geräteansicht zeigt ohne separates Leserecht eingeschränkte Dokumente.');
+        $visibleDocuments = array_map('intval', array_column(
+            documentationForDevice($database, $deviceId, $deviceManager, false), 'id'
+        ));
+        expectDocumentationDatabase($visibleDocuments === [$public['id']],
+            'Die Geräteansicht zeigt eingeschränkte Dokumente ohne abgeschlossene 2FA.');
+        $visibleDocuments = array_map('intval', array_column(
+            documentationForDevice($database, $deviceId, $deviceManager, true), 'id'
+        ));
+        expectDocumentationDatabase(count($visibleDocuments) === 2
+            && in_array($public['id'], $visibleDocuments, true)
+            && in_array($restricted['id'], $visibleDocuments, true),
+            'Die Geräteansicht zeigt berechtigten Nutzern nicht alle verknüpften Dokumente.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForDevice($database, $deviceId, $manager, true));
+        $database->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")
+            ->execute([$deviceReader]);
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForDevice($database, $deviceId, $deviceReader, true));
+        $membership->execute([$deviceReader]);
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationDeviceLinks($database, $restricted['id'], $deviceReader, true));
+        documentationSetArchived($database, $public['id'], $manager, false, true);
+        $archivedDocuments = documentationForDevice($database, $deviceId, $deviceReader, false);
+        expectDocumentationDatabase(count($archivedDocuments) === 1 && $archivedDocuments[0]['archived_at'] !== null,
+            'Archivierte Dokumente bleiben in der Geräteansicht nicht erkennbar.');
+        expectDocumentationDatabase(count(documentationDeviceLinks($database, $public['id'], $deviceReader, false)) === 1,
+            'Archivierung hat die Geräteverknüpfung entfernt.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeDeviceLink($database, $public['id'], $deviceId, $deviceManager, true, false));
+        documentationSetArchived($database, $public['id'], $manager, false, false);
+        documentationChangeDeviceLink($database, $public['id'], $deviceId, $deviceManager, true, false);
+        expectDocumentationDatabase(documentationDeviceLinks($database, $public['id'], $deviceReader, false) === [],
+            'Die Geräteverknüpfung wurde nicht entfernt.');
+    } else {
+        echo "Geräteverknüpfungs-Datenbanktests übersprungen: Migration fehlt.\n";
+    }
+    if (licenseCatalogAvailable($database) && documentationLicensePoolLinksAvailable($database)) {
+        $poolManager = createUser($database, 'doc-pool-manager-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', true, false, false, false, false, true, true);
+        $poolReader = createUser($database, 'doc-pool-reader-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', true);
+        $membership->execute([$poolManager]);
+        $membership->execute([$poolReader]);
+        $database->prepare("INSERT INTO software_products (name, publisher, notes) VALUES (?, '', '')")
+            ->execute(['Testprodukt ' . $suffix]);
+        $productId = (int) $database->lastInsertId();
+        $database->prepare(
+            "INSERT INTO license_pools (product_id, license_model, purchased_quantity, notes, status)
+             VALUES (?, 'user', 1, '', 'disabled')"
+        )->execute([$productId]);
+        $poolId = (int) $database->lastInsertId();
+        documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolManager, true, true);
+        expectDocumentationDatabase((int) documentationLicensePoolLinks(
+            $database, $public['id'], $poolReader, false
+        )[0]['id'] === $poolId, 'Lizenzverknüpfung fehlt auf der Dokumentseite.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationLicensePoolLinks($database, $public['id'], $manager, true));
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolReader, true, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolManager, true, true));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeLicensePoolLink($database, $restricted['id'], $poolId, $poolManager, false, true));
+        documentationChangeLicensePoolLink($database, $restricted['id'], $poolId, $poolManager, true, true);
+        foreach ([[$poolReader, true], [$poolManager, false]] as [$readerId, $twoFactor]) {
+            $visible = array_map('intval', array_column(
+                documentationForLicensePools($database, [$poolId], $readerId, $twoFactor), 'id'
+            ));
+            expectDocumentationDatabase($visible === [$public['id']],
+                'Lizenzansicht zeigt ein eingeschränktes Dokument ohne Recht oder 2FA.');
+        }
+        $visible = array_map('intval', array_column(
+            documentationForLicensePools($database, [$poolId], $poolManager, true), 'id'
+        ));
+        expectDocumentationDatabase(count($visible) === 2 && in_array($public['id'], $visible, true)
+            && in_array($restricted['id'], $visible, true), 'Lizenzansicht zeigt nicht beide Dokumente.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForLicensePools($database, [$poolId], $manager, true));
+        $database->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")
+            ->execute([$poolReader]);
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForLicensePools($database, [$poolId], $poolReader, true));
+        $membership->execute([$poolReader]);
+        documentationSetArchived($database, $public['id'], $manager, true, true);
+        $visible = documentationForLicensePools($database, [$poolId], $poolReader, false);
+        expectDocumentationDatabase(count($visible) === 1 && $visible[0]['archived_at'] !== null,
+            'Archiviertes Dokument bleibt nicht sichtbar.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolManager, true, false));
+        documentationSetArchived($database, $public['id'], $manager, true, false);
+        $database->prepare("UPDATE license_pools SET status = 'archived' WHERE id = ?")->execute([$poolId]);
+        expectDocumentationDatabase(count(documentationLicensePoolLinks(
+            $database, $public['id'], $poolReader, false
+        )) === 1, 'Archivierung des Lizenzbestands hat die Verknüpfung entfernt.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolManager, true, false));
+        $options = array_map('intval', array_column(documentationLicensePoolOptions($database, $poolReader), 'id'));
+        expectDocumentationDatabase(!in_array($poolId, $options, true), 'Archivierter Bestand ist auswählbar.');
+        $database->prepare("UPDATE license_pools SET status = 'active' WHERE id = ?")->execute([$poolId]);
+        documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolManager, true, false);
+        expectDocumentationDatabase(documentationLicensePoolLinks($database, $public['id'], $poolReader, false) === [],
+            'Lizenzverknüpfung wurde nicht entfernt.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeLicensePoolLink($database, $public['id'], $poolId, $poolManager, true, false));
+    } else {
+        echo "Lizenzverknüpfungs-Datenbanktests übersprungen: Migration fehlt.\n";
+    }
+    if (licenseCatalogAvailable($database) && documentationSoftwareProductLinksAvailable($database)) {
+        $productManager = createUser($database, 'doc-product-manager-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', true, false, false, false, false, true, true);
+        $productReader = createUser($database, 'doc-product-reader-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', true);
+        $membership->execute([$productManager]);
+        $membership->execute([$productReader]);
+        $database->prepare("INSERT INTO software_products (name, publisher, notes, active) VALUES (?, '', '', 0)")
+            ->execute(['Inaktives Testprodukt ' . $suffix]);
+        $productId = (int) $database->lastInsertId();
+        documentationChangeSoftwareProductLink($database, $public['id'], $productId, $productManager, true, true);
+        $links = documentationSoftwareProductLinks($database, $public['id'], $productReader, false);
+        expectDocumentationDatabase(count($links) === 1 && (int) $links[0]['id'] === $productId
+            && !(bool) $links[0]['active'], 'Inaktives Produkt fehlt in der Dokumentansicht.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationSoftwareProductLinks($database, $public['id'], $manager, true));
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationChangeSoftwareProductLink($database, $public['id'], $productId, $productReader, true, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeSoftwareProductLink($database, $public['id'], $productId, $productManager, true, true));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeSoftwareProductLink($database, $restricted['id'], $productId, $productManager, false, true));
+        documentationChangeSoftwareProductLink($database, $restricted['id'], $productId, $productManager, true, true);
+        foreach ([[$productReader, true], [$productManager, false]] as [$readerId, $twoFactor]) {
+            $visible = array_map('intval', array_column(
+                documentationForSoftwareProducts($database, [$productId], $readerId, $twoFactor), 'id'
+            ));
+            expectDocumentationDatabase($visible === [$public['id']],
+                'Produktansicht zeigt ein eingeschränktes Dokument ohne Recht oder 2FA.');
+        }
+        $visible = array_map('intval', array_column(
+            documentationForSoftwareProducts($database, [$productId], $productManager, true), 'id'
+        ));
+        expectDocumentationDatabase(count($visible) === 2 && in_array($public['id'], $visible, true)
+            && in_array($restricted['id'], $visible, true), 'Produktansicht zeigt nicht beide Dokumente.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForSoftwareProducts($database, [$productId], $manager, true));
+        $database->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")
+            ->execute([$productReader]);
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForSoftwareProducts($database, [$productId], $productReader, true));
+        $membership->execute([$productReader]);
+        documentationSetArchived($database, $public['id'], $manager, true, true);
+        $visible = documentationForSoftwareProducts($database, [$productId], $productReader, false);
+        expectDocumentationDatabase(count($visible) === 1 && $visible[0]['archived_at'] !== null,
+            'Archiviertes Dokument bleibt nicht in der Produktansicht sichtbar.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeSoftwareProductLink($database, $public['id'], $productId, $productManager, true, false));
+        documentationSetArchived($database, $public['id'], $manager, true, false);
+        documentationChangeSoftwareProductLink($database, $public['id'], $productId, $productManager, true, false);
+        expectDocumentationDatabase(documentationSoftwareProductLinks($database, $public['id'], $productReader, false) === [],
+            'Softwareproduktverknüpfung wurde nicht entfernt.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeSoftwareProductLink($database, $public['id'], $productId, $productManager, true, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeSoftwareProductLink($database, $public['id'], PHP_INT_MAX, $productManager, true, true));
+    } else {
+        echo "Softwareproduktverknüpfungs-Datenbanktests übersprungen: Migration fehlt.\n";
+    }
+    if (documentationTicketLinksAvailable($database)) {
+        $ticketManager = createUser($database, 'doc-ticket-manager-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', false, false, false, false, true, true, true);
+        $ticketReader = createUser($database, 'doc-ticket-reader-' . $suffix, bin2hex(random_bytes(16)),
+            false, false, false, 'it_team', false, false, false, false, true);
+        $membership->execute([$ticketManager]);
+        $membership->execute([$ticketReader]);
+        $database->prepare(
+            "INSERT INTO devices (inventory_number, designation, category, model, location, device_condition, notes)
+             VALUES (?, 'Ticketgerät', '', '', '', '', '')"
+        )->execute(['test-doc-ticket-' . $suffix]);
+        $ticketDeviceId = (int) $database->lastInsertId();
+        $database->prepare(
+            "INSERT INTO tickets (device_id, created_by, inventory_number_snapshot, subject, category, description)
+             VALUES (?, ?, ?, 'Testticket', 'device', 'Testbeschreibung')"
+        )->execute([$ticketDeviceId, $ticketManager, 'test-doc-ticket-' . $suffix]);
+        $ticketId = (int) $database->lastInsertId();
+        documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, true);
+        expectDocumentationDatabase((int) documentationTicketLinks(
+            $database, $public['id'], $ticketReader, false
+        )[0]['id'] === $ticketId, 'Die Ticketverknüpfung fehlt in der Dokumentansicht.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationTicketLinks($database, $public['id'], $manager, true));
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $manager, true, false));
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketReader, true, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, true));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $restricted['id'], $ticketId, $ticketManager, false, true));
+        documentationChangeTicketLink($database, $restricted['id'], $ticketId, $ticketManager, true, true);
+        $visibleDocuments = array_map('intval', array_column(
+            documentationForTicket($database, $ticketId, $ticketReader, true), 'id'
+        ));
+        expectDocumentationDatabase($visibleDocuments === [$public['id']],
+            'Die Ticketansicht zeigt eingeschränkte Dokumente ohne Leserecht.');
+        $visibleDocuments = array_map('intval', array_column(
+            documentationForTicket($database, $ticketId, $ticketManager, false), 'id'
+        ));
+        expectDocumentationDatabase($visibleDocuments === [$public['id']],
+            'Die Ticketansicht zeigt eingeschränkte Dokumente ohne abgeschlossene 2FA.');
+        expectDocumentationDatabase(count(documentationForTicket($database, $ticketId, $ticketManager, true)) === 2,
+            'Die Ticketansicht zeigt nicht alle zugänglichen Dokumente.');
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForTicket($database, $ticketId, $manager, true));
+        $database->prepare("DELETE FROM documentation_group_members WHERE group_key = 'it' AND user_id = ?")
+            ->execute([$ticketReader]);
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationForTicket($database, $ticketId, $ticketReader, true));
+        $membership->execute([$ticketReader]);
+        documentationSetArchived($database, $public['id'], $manager, false, true);
+        expectDocumentationDatabase(documentationForTicket($database, $ticketId, $ticketReader, false)[0]['archived_at'] !== null,
+            'Die Ticketansicht kennzeichnet das archivierte Dokument nicht.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, false));
+        documentationSetArchived($database, $public['id'], $manager, false, false);
+        $database->prepare("UPDATE tickets SET status = 'archived' WHERE id = ?")->execute([$ticketId]);
+        expectDocumentationDatabase(documentationTicketOptions($database, $ticketManager) === [],
+            'Archivierte Tickets werden zur neuen Verknüpfung angeboten.');
+        expectDocumentationDatabase(count(documentationTicketLinks($database, $public['id'], $ticketManager, true)) === 1,
+            'Die Ticketarchivierung hat eine Verknüpfung entfernt.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, true));
+        $database->prepare("UPDATE tickets SET status = 'deactivated' WHERE id = ?")->execute([$ticketId]);
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, false));
+        $database->prepare("UPDATE tickets SET status = 'new' WHERE id = ?")->execute([$ticketId]);
+        documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, false);
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeTicketLink($database, $public['id'], $ticketId, $ticketManager, true, false));
+        $database->prepare('DELETE FROM tickets WHERE id = ?')->execute([$ticketId]);
+        expectDocumentationDatabase(documentationForTicket($database, $ticketId, $ticketManager, true) === [],
+            'Eine verwaiste Ticketverknüpfung ist nach der Testlöschung verblieben.');
+    } else {
+        echo "Ticketverknüpfungs-Datenbanktests übersprungen: Migration fehlt.\n";
+    }
+    if (documentationRelationsAvailable($database)) {
+        $relatedInput = $publicInput;
+        $relatedInput['title'] = 'Zugehöriges Dokument ' . $suffix;
+        $related = documentationCreate($database, $manager, true, $relatedInput);
+        documentationChangeRelation($database, $public['id'], $related['id'], $manager, true, true);
+        expectDocumentationDatabase((int) documentationRelatedDocuments(
+            $database, $related['id'], $editor, false
+        )[0]['id'] === $public['id'], 'Die Dokumentverknüpfung ist nicht beidseitig sichtbar.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $related['id'], $public['id'], $manager, true, true));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $public['id'], $public['id'], $manager, true, true));
+        expectDocumentationDatabaseException(RuntimeException::class,
+            fn () => documentationChangeRelation($database, $public['id'], $related['id'], $reviewer, true, false));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $public['id'], $restricted['id'], $editor, true, true));
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $public['id'], $restricted['id'], $manager, false, true));
+        documentationChangeRelation($database, $public['id'], $restricted['id'], $manager, true, true);
+        $visible = array_map('intval', array_column(documentationRelatedDocuments(
+            $database, $public['id'], $editor, true
+        ), 'id'));
+        expectDocumentationDatabase($visible === [$related['id']],
+            'Die Dokumentverknüpfung zeigt eingeschränkte Ziele ohne Leserecht.');
+        $visible = array_map('intval', array_column(documentationRelatedDocuments(
+            $database, $public['id'], $manager, false
+        ), 'id'));
+        expectDocumentationDatabase($visible === [$related['id']],
+            'Die Dokumentverknüpfung zeigt eingeschränkte Ziele ohne 2FA.');
+        expectDocumentationDatabase(count(documentationRelatedDocuments(
+            $database, $public['id'], $manager, true
+        )) === 2, 'Zugängliche Dokumentverknüpfungen fehlen.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationRelatedDocuments($database, $public['id'], $outsider, true));
+        documentationSetArchived($database, $related['id'], $manager, false, true);
+        $visible = documentationRelatedDocuments($database, $public['id'], $editor, false);
+        expectDocumentationDatabase(count($visible) === 1 && $visible[0]['archived_at'] !== null,
+            'Archivierte Dokumentverknüpfungen bleiben nicht sichtbar.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $public['id'], $related['id'], $manager, true, false));
+        documentationSetArchived($database, $related['id'], $manager, false, false);
+        documentationSetArchived($database, $public['id'], $manager, false, true);
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $related['id'], $public['id'], $manager, true, false));
+        documentationSetArchived($database, $public['id'], $manager, false, false);
+        documentationChangeRelation($database, $related['id'], $public['id'], $manager, true, false);
+        expectDocumentationDatabase(documentationRelatedDocuments($database, $related['id'], $manager, true) === [],
+            'Die Dokumentverknüpfung wurde nicht beidseitig entfernt.');
+        expectDocumentationDatabaseException(InvalidArgumentException::class,
+            fn () => documentationChangeRelation($database, $related['id'], $public['id'], $manager, true, false));
+    } else {
+        echo "Dokumentverknüpfungs-Datenbanktests übersprungen: Migration fehlt.\n";
+    }
 } finally {
     if ($database->inTransaction()) {
         $database->rollBack();
