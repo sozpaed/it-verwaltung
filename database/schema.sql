@@ -324,6 +324,8 @@ CREATE TABLE devices (
     location VARCHAR(150) NOT NULL,
     purchase_date DATE NULL,
     purchase_price DECIMAL(12,2) NULL,
+    dealer VARCHAR(150) NOT NULL DEFAULT '',
+    warranty_ends_on DATE NULL,
     graphics_card VARCHAR(150) NOT NULL DEFAULT '',
     processor VARCHAR(150) NOT NULL DEFAULT '',
     storage_capacity VARCHAR(150) NOT NULL DEFAULT '',

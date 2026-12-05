@@ -225,6 +225,26 @@ httpExpect($status === 200 && str_contains($auditPage, 'Sicherheits- und Änderu
     && str_contains($auditPage, 'login failed') && str_contains($auditPage, 'two factor login succeeded')
     && !str_contains($auditPage, $password), 'Audit-Protokollseite oder vertrauliche Anmeldedatentrennung fehlerhaft.');
 
+$db->exec('ALTER TABLE devices DROP COLUMN dealer, DROP COLUMN warranty_ends_on');
+try {
+    [$status, $legacyPurchaseForm] = testRequest('/?neu=1', $cookie);
+    httpExpect($status === 200 && !str_contains($legacyPurchaseForm, 'name="Händler"')
+        && str_contains($legacyPurchaseForm, 'Händler und Garantieende stehen erst nach'),
+        'Fehlende Kaufangabenmigration wurde nicht korrekt angezeigt.');
+    [$status, $legacyCsv] = testRequest('/?geraete=1&inventarexport=1', $cookie);
+    httpExpect($status === 200 && !str_contains($legacyCsv, 'Garantieende'),
+        'Inventarexport funktioniert ohne Kaufangabenmigration nicht.');
+    $db->exec("ALTER TABLE devices ADD COLUMN dealer VARCHAR(150) NOT NULL DEFAULT ''");
+    [$status] = testRequest('/?geraete=1', $cookie);
+    httpExpect($status === 500, 'Ein unvollständiges Kaufangabenschema wurde nicht abgewiesen.');
+} finally {
+    if (!$db->query("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+        AND table_name = 'devices' AND column_name = 'dealer'")->fetchColumn()) {
+        $db->exec("ALTER TABLE devices ADD COLUMN dealer VARCHAR(150) NOT NULL DEFAULT ''");
+    }
+    $db->exec('ALTER TABLE devices ADD COLUMN warranty_ends_on DATE NULL');
+}
+
 $db->exec('ALTER TABLE inventory_settings MODIFY COLUMN kind ' . INVENTORY_SETTINGS_LEGACY_TYPE . ' NOT NULL');
 try {
     [$status, $oldSettings] = testRequest('/?stammdaten=status', $cookie);
@@ -392,6 +412,11 @@ try {
         'csrf' => testCsrf($adminPage), 'action' => 'save_inventory_room', 'code' => 'E01', 'name' => 'Test',
     ]);
     httpExpect($status === 503, 'Raumanlage ohne Raumtabellen wurde nicht gesperrt.');
+    [$status, $legacyInventory] = testRequest('/?geraete=1', $cookie);
+    httpExpect($status === 200 && !str_contains($legacyInventory, 'name="bereich_raum"'),
+        'Inventarübersicht funktioniert ohne Raummigration nicht oder zeigt nicht verfügbare Filter.');
+    [$status] = testRequest('/?geraete=1&charge=01', $cookie);
+    httpExpect($status === 400, 'Inventarfilter ohne erforderliche Migration wurden akzeptiert.');
 } finally {
     $db->exec('RENAME TABLE test_hidden_rooms TO inventory_rooms, test_hidden_room_aliases TO inventory_room_aliases');
 }
@@ -496,7 +521,9 @@ $forgedNumber = 'TEST-MANUAL-' . bin2hex(random_bytes(6));
     'Inventarnummer' => 'MANUELL-DARF-NICHT-ANGELEGT-WERDEN',
 ]);
 httpExpect($status === 400, 'Manuelle Inventarnummer ohne geplante Zuordnung wurde angenommen.');
-[$status] = testRequest('/', $cookie, $autoForm);
+[$status] = testRequest('/', $cookie, array_replace($autoForm, [
+    'Händler' => ' Händler <Test> ', 'Garantieende' => '2028-02-29',
+]));
 httpExpect($status === 303, 'Geplante automatische Inventarnummer konnte nicht gespeichert werden.');
 $query = $db->prepare('SELECT id FROM devices WHERE inventory_number = ?');
 $query->execute([$oldNumber]);
@@ -504,13 +531,27 @@ $historyDeviceId = (int) $query->fetchColumn();
 [$status, $editPage] = testRequest('/?id=' . $historyDeviceId, $cookie);
 httpExpect($status === 200 && str_contains($editPage, 'Aktuelle Inventarnummer:')
     && str_contains($editPage, 'name="Charge"') && str_contains($editPage, 'name="status_id" required')
+    && str_contains($editPage, 'name="Händler"') && str_contains($editPage, 'Händler &lt;Test&gt;')
+    && str_contains($editPage, 'name="Garantieende"') && str_contains($editPage, 'value="2028-02-29"')
     && !str_contains($editPage, 'name="Inventarnummer"'),
     'Die Bearbeitung zeigt keine geplanten Stammdaten oder erlaubt manuelle Inventarnummern.');
+[$status] = testRequest('/', $cookie, array_replace($autoForm, [
+    'id' => (string) $historyDeviceId, 'Händler' => 'Nicht speichern', 'Garantieende' => '2027-02-29',
+]));
+$purchaseQuery = $db->prepare('SELECT dealer, warranty_ends_on FROM devices WHERE id = ?');
+$purchaseQuery->execute([$historyDeviceId]);
+$purchaseFields = $purchaseQuery->fetch();
+httpExpect($status === 400 && $purchaseFields['dealer'] === 'Händler <Test>'
+    && $purchaseFields['warranty_ends_on'] === '2028-02-29', 'Ungültiges Garantieende wurde gespeichert.');
 [$status] = testRequest('/', $cookie, array_replace($autoForm, [
     'id' => (string) $historyDeviceId, 'Charge' => '02', 'Inventarnummer' => $forgedNumber,
     'Seriennummer' => 'serial_%!-unique', 'Produktname' => 'Testprodukt-Suche', 'Modell' => 'Testmodell-Suche',
 ]));
 httpExpect($status === 303, 'Gerät mit geänderter Charge konnte nicht gespeichert werden.');
+$purchaseQuery->execute([$historyDeviceId]);
+$purchaseFields = $purchaseQuery->fetch();
+httpExpect($purchaseFields['dealer'] === 'Händler <Test>' && $purchaseFields['warranty_ends_on'] === '2028-02-29',
+    'Nicht übermittelte Kaufangaben wurden beim Bearbeiten überschrieben.');
 $query = $db->prepare(
     'SELECT d.inventory_number, h.retired_at FROM inventory_number_history h
      JOIN inventory_identities i ON i.id = h.identity_id JOIN devices d ON d.id = i.device_id
@@ -536,6 +577,20 @@ httpExpect((int) $query->fetchColumn() === 1, 'Die automatische Vergabe überspr
 httpExpect($status === 303, 'Ein weiteres Gerät konnte nicht automatisch nummeriert werden.');
 $query->execute([$thirdAutoNumber]);
 httpExpect($query->fetchColumn() !== false, 'Automatische Vergabe übersprang die historische Nummer nicht.');
+$thirdDeviceQuery = $db->prepare('SELECT id FROM devices WHERE inventory_number = ?');
+$thirdDeviceQuery->execute([$thirdAutoNumber]);
+$thirdDeviceId = (int) $thirdDeviceQuery->fetchColumn();
+[$status] = testRequest('/', $cookie, array_replace($autoForm, [
+    'id' => (string) $thirdDeviceId, 'Händler' => 'Testhändler', 'Garantieende' => '2030-01-15',
+]));
+httpExpect($status === 303, 'Kaufangaben konnten nicht bearbeitet werden.');
+[$status] = testRequest('/', $cookie, array_replace($autoForm, [
+    'id' => (string) $thirdDeviceId, 'Händler' => '', 'Garantieende' => '',
+]));
+$purchaseQuery->execute([$thirdDeviceId]);
+$clearedPurchaseFields = $purchaseQuery->fetch();
+httpExpect($status === 303 && $clearedPurchaseFields['dealer'] === '' && $clearedPurchaseFields['warranty_ends_on'] === null,
+    'Optionale Kaufangaben konnten nicht geleert werden.');
 
 $db->prepare('UPDATE devices SET serial_number = ? WHERE inventory_number = ?')
     ->execute(['serialXXother', $thirdAutoNumber]);
@@ -573,6 +628,114 @@ $db->prepare('INSERT INTO inventory_number_history (inventory_number, identity_i
 httpExpect($status === 200 && str_contains($deletedSearch, 'Historie gelöschter Geräte')
     && str_contains($deletedSearch, $deletedNumber) && str_contains($deletedSearch, '2026-01-02 03:04:05'),
     'Minimierte Historie eines gelöschten Geräts fehlt.');
+$db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('location', ?)")
+    ->execute(['Filterstandort <Test>']);
+$filterLocationId = (int) $db->lastInsertId();
+$db->prepare("UPDATE devices SET inventory_location_id = ?, location = 'Anderer alter Standort' WHERE id = ?")
+    ->execute([$filterLocationId, $historyDeviceId]);
+$db->prepare('UPDATE devices SET location = ? WHERE inventory_number = ?')
+    ->execute(['Alter Standort', $thirdAutoNumber]);
+[$status] = testRequest('/', $cookie, array_replace($autoForm, [
+    'location_kind' => 'room', 'area_id' => '', 'room_id' => (string) $roomId, 'Charge' => '03',
+]));
+httpExpect($status === 303, 'Gerät im Testraum konnte nicht angelegt werden.');
+$query = $db->prepare('SELECT id FROM devices WHERE inventory_room_id = ? AND inventory_batch = ?');
+$query->execute([$roomId, '03']);
+$roomDeviceId = (int) $query->fetchColumn();
+$typeId = (int) $db->query("SELECT id FROM inventory_settings WHERE kind = 'type' AND code = 'PC'")->fetchColumn();
+$otherTypeId = (int) $db->query("SELECT id FROM inventory_settings WHERE kind = 'type' AND code = 'TB'")->fetchColumn();
+$db->prepare("INSERT INTO inventory_settings (kind, name) VALUES ('status', ?)")->execute(['Anderer Filterstatus']);
+$otherStatusId = (int) $db->lastInsertId();
+$combinedFilter = http_build_query([
+    'geraete' => '1', 'suche' => $oldNumber, 'bereich_raum' => 'area:' . $areaId,
+    'geraeteart' => (string) $typeId, 'charge' => '02', 'standort' => 'Filterstandort <Test>',
+    'status' => (string) $statusId,
+]);
+[$status, $filteredDevices] = testRequest('/?' . $combinedFilter, $cookie);
+httpExpect($status === 200 && substr_count($filteredDevices, 'href="/?id=' . $historyDeviceId . '"') === 1
+    && !str_contains($filteredDevices, 'href="/?id=' . $roomDeviceId . '"')
+    && str_contains($filteredDevices, 'Filterstandort &lt;Test&gt;')
+    && str_contains($filteredDevices, 'value="02"')
+    && str_contains($filteredDevices, 'name="inventarexport"'), 'Kombinierte Inventarfilter, Suchhistorie oder Export fehlen.');
+$db->prepare('UPDATE devices SET manufacturer = ? WHERE id = ?')
+    ->execute([" =SUM(1;2)\n\"Test\"", $historyDeviceId]);
+$inventoryExportEvents = (int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'inventory_exported'"
+)->fetchColumn();
+[$status, $csv, $csvHeaders] = testRequest('/?' . $combinedFilter . '&inventarexport=1', $cookie);
+$csvStream = fopen('php://temp', 'w+');
+fwrite($csvStream, substr($csv, 3));
+rewind($csvStream);
+$csvColumns = fgetcsv($csvStream, 0, ';', '"', '');
+$csvRow = fgetcsv($csvStream, 0, ';', '"', '');
+$csvExtraRow = fgetcsv($csvStream, 0, ';', '"', '');
+fclose($csvStream);
+httpExpect($status === 200 && str_starts_with($csv, "\xEF\xBB\xBF")
+    && str_contains(implode("\n", $csvHeaders), 'Content-Type: text/csv; charset=UTF-8')
+    && str_contains(implode("\n", $csvHeaders), 'filename="geraete.csv"')
+    && $csvColumns === array_keys(inventoryOverviewFields(true)) && is_array($csvRow)
+    && count($csvRow) === count($csvColumns) && $csvRow[0] === $newNumber && $csvExtraRow === false
+    && $csvRow[array_search('Hersteller', $csvColumns, true)] === "' =SUM(1;2)\n\"Test\""
+    && $csvRow[array_search('Händler', $csvColumns, true)] === 'Händler <Test>'
+    && $csvRow[array_search('Garantieende', $csvColumns, true)] === '2028-02-29'
+    && $csvRow[array_search('Typ', $csvColumns, true)] !== ''
+    && !str_contains($csv, $oldNumber) && !str_contains($csv, $thirdAutoNumber)
+    && !str_contains($csv, 'test-private-recipient'),
+    'Gefilterter Inventarexport ist fehlerhaft oder enthält ausgeschlossene Daten.');
+$exportEvent = $db->query(
+    "SELECT actor_id, details FROM audit_events WHERE event_type = 'inventory_exported' ORDER BY sequence DESC LIMIT 1"
+)->fetch();
+httpExpect((int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'inventory_exported'"
+)->fetchColumn() === $inventoryExportEvents + 1
+    && (int) $exportEvent['actor_id'] === $adminId && $exportEvent['details'] === '[]',
+    'Inventarexport wurde nicht minimal und korrekt protokolliert.');
+[$status, $emptyCsv] = testRequest('/?geraete=1&inventarexport=1&suche=' . rawurlencode($deletedNumber), $cookie);
+httpExpect($status === 200 && !str_contains($emptyCsv, $deletedNumber)
+    && substr_count($emptyCsv, "\n") === 1, 'Gelöschte Geräte oder zusätzliche Zeilen im leeren Inventarexport.');
+[$status] = testRequest('/?geraete=1&inventarexport=1&charge=00', $cookie);
+httpExpect($status === 400, 'Inventarexport akzeptierte einen ungültigen Filter.');
+[$status] = testRequest('/?inventarexport=1', $cookie);
+httpExpect($status === 400, 'Inventarexport ohne Geräteansicht wurde akzeptiert.');
+$originalAuditHash = $db->query('SELECT last_hash FROM audit_log_state WHERE id = 1')->fetchColumn();
+$db->exec("UPDATE audit_log_state SET last_hash = REPEAT('0', 64) WHERE id = 1");
+try {
+    [$status, $failedExport, $failedHeaders] = testRequest('/?' . $combinedFilter . '&inventarexport=1', $cookie);
+    httpExpect($status === 503 && !str_starts_with($failedExport, "\xEF\xBB\xBF")
+        && !str_contains(implode("\n", $failedHeaders), 'text/csv')
+        && !str_contains($failedExport, $newNumber), 'Inventarexport trotz fehlgeschlagener Audit-Protokollierung ausgegeben.');
+} finally {
+    $db->prepare('UPDATE audit_log_state SET last_hash = ? WHERE id = 1')->execute([$originalAuditHash]);
+}
+$db->prepare('UPDATE devices SET manufacturer = ? WHERE id = ?')->execute(['', $historyDeviceId]);
+foreach ([
+    ['bereich_raum' => 'room:' . $roomId, 'expected' => $roomDeviceId],
+    ['charge' => '01', 'expected' => null],
+    ['standort' => 'Alter Standort', 'expected' => null],
+    ['geraeteart' => (string) $otherTypeId, 'expected' => null],
+    ['status' => (string) $otherStatusId, 'expected' => null],
+] as $case) {
+    $expectedId = $case['expected'];
+    unset($case['expected']);
+    [$status, $filteredDevices] = testRequest('/?' . http_build_query(['geraete' => '1'] + $case), $cookie);
+    httpExpect($status === 200 && !str_contains($filteredDevices, 'href="/?id=' . $historyDeviceId . '"')
+        && ($expectedId === null || str_contains($filteredDevices, 'href="/?id=' . $expectedId . '"'))
+        && (!isset($case['standort']) || str_contains($filteredDevices, $thirdAutoNumber)),
+        'Einzelner Inventarfilter lieferte falsche Geräte.');
+}
+[$status, $filteredDeleted] = testRequest('/?' . http_build_query([
+    'geraete' => '1', 'suche' => $deletedNumber, 'bereich_raum' => 'area:' . $areaId,
+]), $cookie);
+httpExpect($status === 200 && !str_contains($filteredDeleted, 'Historie gelöschter Geräte')
+    && str_contains($filteredDeleted, 'Gelöschte Geräte erscheinen bei gesetzten Filtern nicht'),
+    'Gelöschte Inventarhistorie wird irreführend mit aktuellen Filtern kombiniert.');
+foreach ([
+    'bereich_raum=area%3A0', 'bereich_raum=room%3A999999999',
+    'geraeteart%5B%5D=1', 'status=999999999', 'charge=00', 'charge=1', 'standort=Unbekannt',
+] as $invalidFilter) {
+    [$status] = testRequest('/?geraete=1&' . $invalidFilter, $cookie);
+    httpExpect($status === 400, 'Ungültiger Inventarfilter wurde akzeptiert.');
+}
 $db->exec('RENAME TABLE inventory_number_history TO test_hidden_number_history, inventory_identities TO test_hidden_identities');
 try {
     [$status, $withoutHistory] = testRequest('/?geraete=1&suche=' . rawurlencode('Testprodukt-Suche'), $cookie);
@@ -623,6 +786,11 @@ $otherCookie = '';
 httpExpect($status === 200 && str_contains($otherPage, 'dringend empfohlen'), 'Freiwilliger 2FA-Hinweis fehlt.');
 [$status] = testRequest('/?geraete=1', $otherCookie);
 httpExpect($status === 403, 'Konto ohne Inventarrecht konnte die Geräteübersicht lesen.');
+[$status] = testRequest('/?geraete=1&inventarexport=1', $otherCookie);
+httpExpect($status === 403, 'Inventarexport ohne Inventar-Leserecht erlaubt.');
+$anonymousInventoryCookie = '';
+[$status] = testRequest('/?geraete=1&inventarexport=1', $anonymousInventoryCookie);
+httpExpect($status === 403, 'Inventarexport ohne Anmeldung erlaubt.');
 [$status] = testRequest('/?konten=1', $otherCookie, [
     'csrf' => testCsrf($otherPage), 'action' => 'set_inventory_access_permissions',
     'account_id' => (string) $otherId, 'can_read_inventory' => '1',
@@ -842,6 +1010,10 @@ $query->execute([$licensePoolId]);
 $keyRecord = $query->fetch();
 httpExpect(is_array($keyRecord) && !str_contains($keyRecord['encrypted_value'], $testLicenseKey),
     'Testschlüssel fehlt oder wurde nicht verschlüsselt gespeichert.');
+[$status, $inventoryCsv] = testRequest('/?geraete=1&inventarexport=1', $cookie);
+httpExpect($status === 200 && !str_contains($inventoryCsv, $testLicenseKey)
+    && !str_contains($inventoryCsv, 'test-private-recipient') && !str_contains($inventoryCsv, $deletedNumber),
+    'Inventarexport enthält Lizenzschlüssel, Ausgabedaten oder gelöschte Geräte.');
 $licenseKeyId = (string) $keyRecord['id'];
 [$status, $licensePage] = testRequest('/?lizenzen=1', $cookie);
 httpExpect($status === 200 && !str_contains($licensePage, $testLicenseKey)
@@ -1961,6 +2133,19 @@ httpExpect($status === 200 && !str_contains($devicePage, 'test-private-recipient
 [$status, $inventoryPage] = testRequest('/?geraete=1', $otherCookie);
 httpExpect($status === 200 && !str_contains($inventoryPage, 'Ausgegeben'),
     'Deaktivierter Ausgabestatus wird angezeigt.');
+[$status, $readOnlyFilteredInventory] = testRequest('/?' . $combinedFilter, $otherCookie);
+httpExpect($status === 200 && str_contains($readOnlyFilteredInventory, 'href="/?id=' . $historyDeviceId . '"'),
+    'Ein Konto mit Inventar-Leserecht kann die Inventarfilter nicht nutzen.');
+httpExpect(!str_contains($readOnlyFilteredInventory, 'name="inventarexport"')
+    && str_contains($readOnlyFilteredInventory, 'Für den CSV-Export ist eine abgeschlossene 2FA erforderlich.'),
+    'Inventarexport wurde ohne 2FA angeboten oder der Hinweis fehlt.');
+$inventoryExportEvents = (int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'inventory_exported'"
+)->fetchColumn();
+[$status] = testRequest('/?' . $combinedFilter . '&inventarexport=1', $otherCookie);
+httpExpect($status === 403 && (int) $db->query(
+    "SELECT COUNT(*) FROM audit_events WHERE event_type = 'inventory_exported'"
+)->fetchColumn() === $inventoryExportEvents, 'Inventarexport ohne 2FA erlaubt oder als erfolgreich protokolliert.');
 foreach (['handover', 'return'] as $action) {
     [$status] = testRequest('/?id=' . $deviceId, $otherCookie, [
         'csrf' => testCsrf($devicePage), 'action' => $action, 'id' => (string) $deviceId,
@@ -2005,6 +2190,25 @@ testRecoveryCodes($otherPage);
 [$status, $otherPage] = testRequest('/', $otherCookie);
 httpExpect($status === 200 && !str_contains($otherPage, '<h2>Wiederherstellungscodes</h2>'),
     'Wiederherstellungscodes wurden mehrfach angezeigt.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId,
+]);
+httpExpect($status === 303, 'Inventarrecht konnte nicht für den 2FA-Exporttest entzogen werden.');
+[$status] = testRequest('/?geraete=1&inventarexport=1', $otherCookie);
+httpExpect($status === 403, 'Inventarexport trotz abgeschlossener 2FA ohne Leserecht erlaubt.');
+[$status] = testRequest('/?konten=1', $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_inventory_access_permissions',
+    'account_id' => (string) $otherId, 'can_read_inventory' => '1',
+]);
+httpExpect($status === 303, 'Inventar-Leserecht konnte für den 2FA-Exporttest nicht vergeben werden.');
+[$status, $readOnlyCsv] = testRequest('/?' . $combinedFilter . '&inventarexport=1', $otherCookie);
+httpExpect($status === 200 && str_starts_with($readOnlyCsv, "\xEF\xBB\xBF")
+    && str_contains($readOnlyCsv, $newNumber), 'Konto mit ausschließlich Leserecht und 2FA konnte nicht exportieren.');
+[$status, $readOnlyDetail] = testRequest('/?id=' . $historyDeviceId, $otherCookie);
+httpExpect($status === 200 && str_contains($readOnlyDetail, 'Händler &lt;Test&gt;')
+    && str_contains($readOnlyDetail, '2028-02-29') && !str_contains($readOnlyDetail, 'name="Händler"'),
+    'Kaufangaben fehlen in der schreibgeschützten Geräteansicht.');
 
 [$status, $adminPage] = testRequest('/?konten=1', $cookie);
 [$status] = testRequest('/?konten=1', $cookie, [

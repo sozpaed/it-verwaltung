@@ -32,6 +32,94 @@ function dateField(array $input, string $key, bool $required = true): ?string
     return $value;
 }
 
+function inventoryFilterValues(array $input): array
+{
+    $areaRoom = field($input, 'bereich_raum', 30, false);
+    if ($areaRoom !== '' && !preg_match('/\A(?:area|room):[1-9][0-9]*\z/', $areaRoom)) {
+        throw new InvalidArgumentException('Ungültiger Bereich oder Raum.');
+    }
+    if ($areaRoom !== '') {
+        [, $id] = explode(':', $areaRoom, 2);
+        settingId($id, true);
+    }
+    $batch = field($input, 'charge', 2, false);
+    if ($batch !== '' && !preg_match('/\A(?:0[1-9]|[1-9][0-9])\z/', $batch)) {
+        throw new InvalidArgumentException('Ungültige Charge.');
+    }
+    return [
+        'area_room' => $areaRoom,
+        'type_id' => settingId($input['geraeteart'] ?? null),
+        'batch' => $batch,
+        'location' => field($input, 'standort', 150, false),
+        'status_id' => settingId($input['status'] ?? null),
+    ];
+}
+
+function inventoryPurchaseFieldsAvailable(PDO $database): bool
+{
+    $count = (int) $database->query(
+        "SELECT COUNT(*) FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'devices'
+           AND column_name IN ('dealer', 'warranty_ends_on')"
+    )->fetchColumn();
+    if ($count !== 0 && $count !== 2) {
+        throw new RuntimeException('Das Schema für Händler und Garantieende ist unvollständig.');
+    }
+    return $count === 2;
+}
+
+function inventoryOverviewFields(bool $purchaseFieldsAvailable = false): array
+{
+    return [
+        'Inventarnummer' => 'inventory_number', 'Bereich / Raum' => 'area_name',
+        'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
+        'Status' => 'status_name', 'Zusätzliche Bezeichnung' => 'designation',
+        'Produktname' => 'product_name', 'Seriennummer' => 'serial_number', 'Modell' => 'model',
+        'Hersteller' => 'manufacturer', 'Standort' => 'location', 'Kaufdatum' => 'purchase_date',
+        'Kaufpreis' => 'purchase_price',
+        ...($purchaseFieldsAvailable ? ['Händler' => 'dealer', 'Garantieende' => 'warranty_ends_on'] : []),
+        'Grafikkarte' => 'graphics_card', 'Prozessor' => 'processor',
+        'Speicher' => 'storage_capacity', 'RAM' => 'ram', 'OS' => 'operating_system',
+        'Bemerkung' => 'notes', 'Zustand' => 'device_condition',
+    ];
+}
+
+function exportCsv(array $rows, array $columns): string
+{
+    $stream = fopen('php://temp', 'w+');
+    if ($stream === false) {
+        throw new RuntimeException('CSV-Ausgabe konnte nicht erstellt werden.');
+    }
+    try {
+        if (fwrite($stream, "\xEF\xBB\xBF") !== 3
+            || fputcsv($stream, array_values($columns), ';', '"', '') === false) {
+            throw new RuntimeException('CSV-Ausgabe konnte nicht geschrieben werden.');
+        }
+        foreach ($rows as $row) {
+            $values = [];
+            foreach (array_keys($columns) as $column) {
+                if (!array_key_exists($column, $row)) {
+                    throw new RuntimeException('Daten für den CSV-Export sind unvollständig.');
+                }
+                $value = (string) ($row[$column] ?? '');
+                if (preg_match('/\A(?:[\t\r\n]|[\x00-\x20]*[=+\-@])/', $value) === 1) {
+                    $value = "'" . $value;
+                }
+                $values[] = $value;
+            }
+            if (fputcsv($stream, $values, ';', '"', '') === false) {
+                throw new RuntimeException('CSV-Ausgabe konnte nicht geschrieben werden.');
+            }
+        }
+        if (!rewind($stream) || ($csv = stream_get_contents($stream)) === false) {
+            throw new RuntimeException('CSV-Ausgabe konnte nicht gelesen werden.');
+        }
+        return $csv;
+    } finally {
+        fclose($stream);
+    }
+}
+
 function deviceValues(array $input): array
 {
     $price = field($input, 'Kaufpreis', 13, false);
@@ -39,7 +127,7 @@ function deviceValues(array $input): array
         throw new InvalidArgumentException('Der Kaufpreis muss eine nicht negative Zahl mit höchstens zwei Nachkommastellen sein.');
     }
 
-    return [
+    $values = [
         'inventory_number' => field($input, 'Inventarnummer', 100),
         'designation' => field($input, 'Bezeichnung', 150, false),
         'product_name' => field($input, 'Produktname', 150, false),
@@ -66,6 +154,13 @@ function deviceValues(array $input): array
         'notes' => field($input, 'Bemerkung', 2000, false),
         'device_condition' => field($input, 'Zustand', 100, false),
     ];
+    if (array_key_exists('Händler', $input)) {
+        $values['dealer'] = field($input, 'Händler', 150, false);
+    }
+    if (array_key_exists('Garantieende', $input)) {
+        $values['warranty_ends_on'] = dateField($input, 'Garantieende', false);
+    }
+    return $values;
 }
 
 function saveDevice(PDO $database, array $input, ?int $id): int
@@ -78,44 +173,17 @@ function saveDevice(PDO $database, array $input, ?int $id): int
             $values['inventory_condition_id'], $values['inventory_location_id']
         );
     }
-    if ($id === null && $plannedFieldsAvailable) {
-        $sql = 'INSERT INTO devices
-                (inventory_number, designation, product_name, category, inventory_area_id, inventory_room_id,
-                 inventory_group_id, inventory_category_id, inventory_batch, inventory_status_id, inventory_condition_id, inventory_location_id,
-                 serial_number, model, manufacturer, location,
-                 purchase_date, purchase_price, graphics_card, processor, storage_capacity, ram, operating_system, notes, device_condition)
-                VALUES (:inventory_number, :designation, :product_name, :category, :inventory_area_id, :inventory_room_id,
-                        :inventory_group_id, :inventory_category_id, :inventory_batch, :inventory_status_id, :inventory_condition_id, :inventory_location_id,
-                        :serial_number, :model, :manufacturer, :location,
-                        :purchase_date, :purchase_price, :graphics_card, :processor, :storage_capacity, :ram, :operating_system, :notes, :device_condition)';
-    } elseif ($id !== null && $plannedFieldsAvailable) {
-        $sql = 'UPDATE devices SET inventory_number = :inventory_number, designation = :designation, product_name = :product_name,
-                category = :category, serial_number = :serial_number, model = :model, manufacturer = :manufacturer, location = :location,
-                inventory_area_id = :inventory_area_id, inventory_room_id = :inventory_room_id,
-                inventory_group_id = :inventory_group_id, inventory_category_id = :inventory_category_id,
-                inventory_batch = :inventory_batch, inventory_status_id = :inventory_status_id,
-                inventory_condition_id = :inventory_condition_id, inventory_location_id = :inventory_location_id,
-                purchase_date = :purchase_date, purchase_price = :purchase_price, graphics_card = :graphics_card, processor = :processor,
-                storage_capacity = :storage_capacity, ram = :ram, operating_system = :operating_system, notes = :notes,
-                device_condition = :device_condition
-                WHERE id = :id';
-        $values['id'] = $id;
-    } elseif ($id === null) {
-        $sql = 'INSERT INTO devices
-                (inventory_number, designation, product_name, category, inventory_area_id, inventory_group_id, inventory_category_id,
-                 serial_number, model, manufacturer, location,
-                 purchase_date, purchase_price, graphics_card, processor, storage_capacity, ram, operating_system, notes, device_condition)
-                VALUES (:inventory_number, :designation, :product_name, :category, :inventory_area_id, :inventory_group_id, :inventory_category_id,
-                        :serial_number, :model, :manufacturer, :location,
-                        :purchase_date, :purchase_price, :graphics_card, :processor, :storage_capacity, :ram, :operating_system, :notes, :device_condition)';
+    if (!inventoryPurchaseFieldsAvailable($database)
+        && (array_key_exists('dealer', $values) || array_key_exists('warranty_ends_on', $values))) {
+        throw new RuntimeException('Händler und Garantieende sind noch nicht eingerichtet.');
+    }
+    $columns = array_keys($values);
+    if ($id === null) {
+        $sql = 'INSERT INTO devices (' . implode(', ', $columns) . ') VALUES (:'
+            . implode(', :', $columns) . ')';
     } else {
-        $sql = 'UPDATE devices SET inventory_number = :inventory_number, designation = :designation, product_name = :product_name,
-                category = :category, serial_number = :serial_number, model = :model, manufacturer = :manufacturer, location = :location,
-                inventory_area_id = :inventory_area_id, inventory_group_id = :inventory_group_id, inventory_category_id = :inventory_category_id,
-                purchase_date = :purchase_date, purchase_price = :purchase_price, graphics_card = :graphics_card, processor = :processor,
-                storage_capacity = :storage_capacity, ram = :ram, operating_system = :operating_system, notes = :notes,
-                device_condition = :device_condition
-                WHERE id = :id';
+        $assignments = array_map(static fn (string $column): string => $column . ' = :' . $column, $columns);
+        $sql = 'UPDATE devices SET ' . implode(', ', $assignments) . ' WHERE id = :id';
         $values['id'] = $id;
     }
     return inventoryNumberingTransaction($database, function () use ($database, $sql, $values, $id): int {

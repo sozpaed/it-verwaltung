@@ -87,6 +87,7 @@ try {
     $licenseImportIdsAvailable = $licenseCatalogAvailable && licenseImportIdsAvailable($db);
     $licenseExpiryRemindersAvailable = $licenseCatalogAvailable && licenseExpiryRemindersAvailable($db);
     $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
+    $inventoryPurchaseFieldsAvailable = inventoryPurchaseFieldsAvailable($db);
     $numberingLockAvailable = inventoryNumberingLockAvailable($db);
     $plannedDeviceColumnsAvailable = inventoryPlannedDeviceFieldsAvailable($db);
     $plannedDeviceSettingsAvailable = inventoryAdditionalSettingsAvailable($db);
@@ -1578,6 +1579,9 @@ if ($user !== null && $id) {
 $devices = [];
 $deletedInventoryNumbers = [];
 $inventorySearch = '';
+$inventoryFilters = ['area_room' => '', 'type_id' => null, 'batch' => '', 'location' => '', 'status_id' => null];
+$inventoryFilterOptions = ['areas' => [], 'rooms' => [], 'types' => [], 'locations' => [], 'statuses' => []];
+$inventoryHasFilters = false;
 $accounts = [];
 $profiles = [];
 $adminCountWithTwoFactor = 0;
@@ -1740,6 +1744,21 @@ if (isset($_GET['dokumentation'])) {
             http_response_code(403);
             exit('Für die Druck- und PDF-Ausgabe ist eine abgeschlossene 2FA erforderlich.');
         }
+    }
+}
+if (isset($_GET['inventarexport'])) {
+    if ($user === null) {
+        http_response_code(403);
+        exit('Anmeldung erforderlich.');
+    }
+    if (!$showInventory || isset($_GET['tickets']) || isset($_GET['dokumentation'])
+        || $_GET['inventarexport'] !== '1') {
+        http_response_code(400);
+        exit('Ungültiger Inventarexport.');
+    }
+    if (!$canReadInventory || !$twoFactorComplete) {
+        http_response_code(403);
+        exit('Für den Inventarexport sind Inventar-Leserecht und eine abgeschlossene 2FA erforderlich.');
     }
 }
 if (isset($_GET['lizenzexport'])) {
@@ -2297,38 +2316,104 @@ if ($user !== null) {
     if ($showInventory) {
         try {
             $inventorySearch = field($_GET, 'suche', 150, false);
+            $inventoryFilters = inventoryFilterValues($_GET);
+            $inventoryHasFilters = $inventoryFilters['area_room'] !== '' || $inventoryFilters['type_id'] !== null
+                || $inventoryFilters['batch'] !== '' || $inventoryFilters['location'] !== ''
+                || $inventoryFilters['status_id'] !== null;
+            if ($inventoryHasFilters && !$plannedDeviceFieldsAvailable) {
+                throw new InvalidArgumentException('Inventarfilter sind noch nicht eingerichtet.');
+            }
+            if ($plannedDeviceFieldsAvailable) {
+                $inventoryFilterOptions['areas'] = inventorySettings($db, 'area');
+                $inventoryFilterOptions['rooms'] = inventoryRooms($db, '');
+                $inventoryFilterOptions['types'] = inventorySettings($db, 'type');
+                $inventoryFilterOptions['statuses'] = inventorySettings($db, 'status');
+                $inventoryFilterOptions['locations'] = $db->query(
+                    "SELECT DISTINCT COALESCE(actual_location.name, d.location) AS location
+                     FROM devices d
+                     LEFT JOIN inventory_settings actual_location ON actual_location.id = d.inventory_location_id
+                     WHERE COALESCE(actual_location.name, d.location) <> '' ORDER BY location"
+                )->fetchAll(PDO::FETCH_COLUMN);
+                $areaRoomOptions = [];
+                foreach ($inventoryFilterOptions['areas'] as $area) {
+                    $areaRoomOptions[] = 'area:' . $area['id'];
+                }
+                foreach ($inventoryFilterOptions['rooms'] as $room) {
+                    $areaRoomOptions[] = 'room:' . $room['id'];
+                }
+                if (($inventoryFilters['area_room'] !== '' && !in_array($inventoryFilters['area_room'], $areaRoomOptions, true))
+                    || ($inventoryFilters['type_id'] !== null && !in_array(
+                        $inventoryFilters['type_id'], array_map('intval', array_column($inventoryFilterOptions['types'], 'id')), true
+                    ))
+                    || ($inventoryFilters['status_id'] !== null && !in_array(
+                        $inventoryFilters['status_id'], array_map('intval', array_column($inventoryFilterOptions['statuses'], 'id')), true
+                    ))
+                    || ($inventoryFilters['location'] !== '' && !in_array(
+                        $inventoryFilters['location'], $inventoryFilterOptions['locations'], true
+                    ))) {
+                    throw new InvalidArgumentException('Ungültiger Inventarfilter.');
+                }
+            }
         } catch (InvalidArgumentException $exception) {
             http_response_code(400);
-            exit('Ungültiger Suchbegriff.');
+            exit('Ungültiger Suchbegriff oder Inventarfilter.');
+        } catch (PDOException|RuntimeException $exception) {
+            error_log('Inventarfilter: ' . $exception->getMessage());
+            http_response_code(503);
+            exit('Die Inventarfilter sind nicht verfügbar. Bitte Migration und Serverprotokoll prüfen.');
         }
-        $where = '';
+        $conditions = [];
         $parameters = [];
         if ($inventorySearch !== '') {
             $pattern = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $inventorySearch) . '%';
-            $conditions = [
+            $searchConditions = [
                 "d.inventory_number LIKE ? ESCAPE '!'",
                 "d.serial_number LIKE ? ESCAPE '!'",
                 "d.product_name LIKE ? ESCAPE '!'",
                 "d.model LIKE ? ESCAPE '!'",
             ];
-            $parameters = array_fill(0, count($conditions), $pattern);
+            $parameters = array_fill(0, count($searchConditions), $pattern);
             if ($inventoryHistoryAvailable) {
-                $conditions[] = "EXISTS (SELECT 1 FROM inventory_identities i
+                $searchConditions[] = "EXISTS (SELECT 1 FROM inventory_identities i
                     INNER JOIN inventory_number_history h ON h.identity_id = i.id
                     WHERE i.device_id = d.id AND h.inventory_number LIKE ? ESCAPE '!')";
                 $parameters[] = $pattern;
-                $deleted = $db->prepare(
-                    "SELECT h.inventory_number, i.deleted_at FROM inventory_identities i
-                     INNER JOIN inventory_number_history h ON h.identity_id = i.id
-                     WHERE i.device_id IS NULL AND i.deleted_at IS NOT NULL
-                       AND h.inventory_number LIKE ? ESCAPE '!'
-                     ORDER BY h.inventory_number"
-                );
-                $deleted->execute([$pattern]);
-                $deletedInventoryNumbers = $deleted->fetchAll();
+                if (!$inventoryHasFilters) {
+                    $deleted = $db->prepare(
+                        "SELECT h.inventory_number, i.deleted_at FROM inventory_identities i
+                         INNER JOIN inventory_number_history h ON h.identity_id = i.id
+                         WHERE i.device_id IS NULL AND i.deleted_at IS NOT NULL
+                           AND h.inventory_number LIKE ? ESCAPE '!'
+                         ORDER BY h.inventory_number"
+                    );
+                    $deleted->execute([$pattern]);
+                    $deletedInventoryNumbers = $deleted->fetchAll();
+                }
             }
-            $where = ' WHERE (' . implode(' OR ', $conditions) . ')';
+            $conditions[] = '(' . implode(' OR ', $searchConditions) . ')';
         }
+        if ($inventoryFilters['area_room'] !== '') {
+            [$kind, $idText] = explode(':', $inventoryFilters['area_room'], 2);
+            $conditions[] = $kind === 'area' ? 'd.inventory_area_id = ?' : 'd.inventory_room_id = ?';
+            $parameters[] = (int) $idText;
+        }
+        if ($inventoryFilters['type_id'] !== null) {
+            $conditions[] = 'device_type.id = ?';
+            $parameters[] = $inventoryFilters['type_id'];
+        }
+        if ($inventoryFilters['batch'] !== '') {
+            $conditions[] = 'd.inventory_batch = ?';
+            $parameters[] = $inventoryFilters['batch'];
+        }
+        if ($inventoryFilters['location'] !== '') {
+            $conditions[] = 'COALESCE(actual_location.name, d.location) = ?';
+            $parameters[] = $inventoryFilters['location'];
+        }
+        if ($inventoryFilters['status_id'] !== null) {
+            $conditions[] = 'd.inventory_status_id = ?';
+            $parameters[] = $inventoryFilters['status_id'];
+        }
+        $where = $conditions === [] ? '' : ' WHERE ' . implode(' AND ', $conditions);
         $plannedJoins = $plannedDeviceFieldsAvailable
             ? 'COALESCE(area.name, room.name) AS area_name, status.name AS status_name,
                COALESCE(actual_location.name, d.location) AS location,
@@ -2341,7 +2426,7 @@ if ($user !== null) {
             : 'area.name AS area_name, \'\' AS status_name, d.location, d.device_condition
                FROM devices d';
         $query = $db->prepare(
-            'SELECT d.*, ' . $plannedJoins . '
+            'SELECT d.*, device_type.name AS type_name, device_group.name AS group_name, ' . $plannedJoins . '
              LEFT JOIN inventory_settings area ON area.id = d.inventory_area_id
              LEFT JOIN inventory_settings device_group ON device_group.id = d.inventory_group_id
              LEFT JOIN inventory_settings category ON category.id = d.inventory_category_id
@@ -2350,6 +2435,20 @@ if ($user !== null) {
         );
         $query->execute($parameters);
         $devices = $query->fetchAll();
+        if (isset($_GET['inventarexport'])) {
+            try {
+                $csv = exportCsv($devices, array_flip(inventoryOverviewFields($inventoryPurchaseFieldsAvailable)));
+                auditAppendEvent($db, (int) $user['id'], 'inventory_exported');
+            } catch (PDOException|RuntimeException $exception) {
+                error_log('Inventarexport: ' . $exception->getMessage());
+                http_response_code(503);
+                exit('Der Inventarexport ist nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+            }
+            header('Content-Type: text/csv; charset=UTF-8');
+            header('Content-Disposition: attachment; filename="geraete.csv"');
+            echo $csv;
+            exit;
+        }
     }
     if ($user['can_manage_users'] && isset($_GET['konten'])) {
         $inventoryPermissionFields = $inventoryAccessPermissionsAvailable
@@ -3696,6 +3795,7 @@ $deviceDetailFields = [
     'Standort' => 'display_location',
     'Kaufdatum' => 'purchase_date',
     'Kaufpreis' => 'purchase_price',
+    ...($inventoryPurchaseFieldsAvailable ? ['Händler' => 'dealer', 'Garantieende' => 'warranty_ends_on'] : []),
     'Grafikkarte' => 'graphics_card',
     'Prozessor' => 'processor',
     'Speicher' => 'storage_capacity',
@@ -3726,6 +3826,9 @@ $deviceDetailFields = [
         : 'Die Inventarnummer wird automatisch nach der Inventarisierung vergeben.' ?>
 Weitere Geräteangaben sind optional.
 Den Kaufpreis inklusive Mehrwertsteuer ohne Währungszeichen mit höchstens zwei Nachkommastellen eingeben.</p>
+<?php if (!$inventoryPurchaseFieldsAvailable): ?>
+<p>Händler und Garantieende stehen erst nach der vorgesehenen Migration zur Verfügung.</p>
+<?php endif ?>
 <form method="post"><input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="save_device">
 <input type="hidden" name="id" value="<?= $device ? (int) $device['id'] : '' ?>">
 <?php
@@ -3835,6 +3938,8 @@ $deviceFields = [
     ...(!$plannedDeviceFieldsAvailable ? ['Standort' => ['location', 150, 'text']] : []),
     'Kaufdatum' => ['purchase_date', 10, 'date'],
     'Kaufpreis' => ['purchase_price', 13, 'price'],
+    ...($inventoryPurchaseFieldsAvailable
+        ? ['Händler' => ['dealer', 150, 'text'], 'Garantieende' => ['warranty_ends_on', 10, 'date']] : []),
     'Grafikkarte' => ['graphics_card', 150, 'text'],
     'Prozessor' => ['processor', 150, 'text'],
     'Speicher' => ['storage_capacity', 150, 'text'],
@@ -3904,30 +4009,55 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?php endif ?></section>
 <?php endif ?>
 <?php if ($showInventory): ?>
-<?php $overviewFields = [
-    'Bereich / Raum' => 'area_name', 'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
-    'Status' => 'status_name',
-    'Zusätzliche Bezeichnung' => 'designation', 'Produktname' => 'product_name',
-    'Seriennummer' => 'serial_number', 'Modell' => 'model', 'Hersteller' => 'manufacturer', 'Standort' => 'location',
-    'Kaufdatum' => 'purchase_date', 'Kaufpreis' => 'purchase_price', 'Grafikkarte' => 'graphics_card',
-    'Prozessor' => 'processor', 'Speicher' => 'storage_capacity', 'RAM' => 'ram', 'OS' => 'operating_system',
-    'Bemerkung' => 'notes', 'Zustand' => 'device_condition',
-]; ?>
+<?php $overviewFields = array_slice(inventoryOverviewFields($inventoryPurchaseFieldsAvailable), 1, null, true); ?>
 <h2>Geräteübersicht</h2>
 <form method="get" action="/">
 <input type="hidden" name="geraete" value="1">
 <label>Suche nach Inventarnummer, Seriennummer, Produktname oder Modell
 <input type="search" name="suche" maxlength="150" value="<?= h($inventorySearch) ?>"></label>
-<button>Suchen</button><a href="/?geraete=1">Suche zurücksetzen</a>
+<?php if ($plannedDeviceFieldsAvailable): ?>
+<label>Bereich oder Raum <select name="bereich_raum"><option value="">Alle Bereiche und Räume</option>
+<?php foreach ($inventoryFilterOptions['areas'] as $area): $value = 'area:' . $area['id']; ?>
+<option value="<?= h($value) ?>" <?= $inventoryFilters['area_room'] === $value ? 'selected' : '' ?>><?= h($area['name'] . ' (' . $area['code'] . ')') ?></option>
+<?php endforeach ?>
+<?php foreach ($inventoryFilterOptions['rooms'] as $room): $value = 'room:' . $room['id']; ?>
+<option value="<?= h($value) ?>" <?= $inventoryFilters['area_room'] === $value ? 'selected' : '' ?>><?= h($room['name'] . ' (' . $room['code'] . ')' . (!$room['active'] ? ' · Inaktiv' : '')) ?></option>
+<?php endforeach ?></select></label>
+<label>Geräteart <select name="geraeteart"><option value="">Alle Gerätearten</option>
+<?php foreach ($inventoryFilterOptions['types'] as $type): ?>
+<option value="<?= (int) $type['id'] ?>" <?= $inventoryFilters['type_id'] === (int) $type['id'] ? 'selected' : '' ?>><?= h($type['name'] . ' (' . $type['code'] . ')') ?></option>
+<?php endforeach ?></select></label>
+<label>Charge <input name="charge" maxlength="2" pattern="0[1-9]|[1-9][0-9]" inputmode="numeric" value="<?= h($inventoryFilters['batch']) ?>" placeholder="01–99"></label>
+<label>Tatsächlicher Standort <select name="standort"><option value="">Alle Standorte</option>
+<?php foreach ($inventoryFilterOptions['locations'] as $location): ?>
+<option value="<?= h($location) ?>" <?= $inventoryFilters['location'] === $location ? 'selected' : '' ?>><?= h($location) ?></option>
+<?php endforeach ?></select></label>
+<label>Status <select name="status"><option value="">Alle Status</option>
+<?php foreach ($inventoryFilterOptions['statuses'] as $status): ?>
+<option value="<?= (int) $status['id'] ?>" <?= $inventoryFilters['status_id'] === (int) $status['id'] ? 'selected' : '' ?>><?= h($status['name']) ?></option>
+<?php endforeach ?></select></label>
+<?php endif ?>
+<button>Suchen und filtern</button>
+<?php if ($twoFactorComplete): ?><button name="inventarexport" value="1">Gefilterte Geräte als CSV exportieren</button><?php endif ?>
+<a href="/?geraete=1">Suche und Filter zurücksetzen</a>
 </form>
+<?php if (!$twoFactorComplete): ?><p>Für den CSV-Export ist eine abgeschlossene 2FA erforderlich.</p><?php endif ?>
+<?php if (!$plannedDeviceFieldsAvailable): ?>
+<p>Inventarfilter stehen nach Einrichtung der geplanten Gerätefelder und Raumverwaltung zur Verfügung.</p>
+<?php else: ?>
+<p>Filter nach Bereich, Raum, Geräteart, Charge und Status berücksichtigen die zugeordneten Stammdaten; ältere Geräte ohne Zuordnung erscheinen dabei nicht.</p>
+<?php endif ?>
 <?php if ($inventoryHistoryAvailable): ?><p>Auch frühere Inventarnummern werden berücksichtigt.</p><?php endif ?>
+<?php if ($inventoryHasFilters && $inventorySearch !== '' && $inventoryHistoryAvailable): ?>
+<p>Gelöschte Geräte erscheinen bei gesetzten Filtern nicht, da ihre früheren Merkmale nicht mehr gespeichert sind.</p>
+<?php endif ?>
 <table><thead><tr><th>Inventarnummer</th>
 <?php foreach ($overviewFields as $label => $key): ?><th><?= h($label) ?></th><?php endforeach ?></tr></thead><tbody>
 <?php foreach ($devices as $row): ?><tr><td><a class="button" href="/?id=<?= (int) $row['id'] ?>"><?= h($row['inventory_number']) ?></a></td>
 <?php foreach ($overviewFields as $key): $value = (string) ($row[$key] ?? ''); ?>
 <td><?= h($value === '' ? '–' : ($key === 'purchase_price' ? str_replace('.', ',', $value) : $value)) ?></td>
 <?php endforeach ?></tr><?php endforeach ?>
-</tbody></table><?php if (!$devices): ?><p><?= $inventorySearch === '' ? 'Noch keine Geräte erfasst.' : 'Keine passenden Geräte gefunden.' ?></p><?php endif ?>
+</tbody></table><?php if (!$devices): ?><p><?= $inventorySearch === '' && !$inventoryHasFilters ? 'Noch keine Geräte erfasst.' : 'Keine passenden Geräte gefunden.' ?></p><?php endif ?>
 <?php if ($deletedInventoryNumbers): ?>
 <h3>Historie gelöschter Geräte</h3>
 <table><thead><tr><th>Inventarnummer</th><th>Gelöscht am</th></tr></thead><tbody>

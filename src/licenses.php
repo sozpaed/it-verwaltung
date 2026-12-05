@@ -1063,45 +1063,13 @@ function licensePools(PDO $database, string $search = ''): array
 
 function licenseMetadataCsv(array $pools): string
 {
-    $stream = fopen('php://temp', 'w+');
-    if ($stream === false) {
-        throw new RuntimeException('CSV-Ausgabe konnte nicht erstellt werden.');
-    }
-    try {
-        $columns = [
-            'import_id' => 'Import-ID', 'product_name' => 'Produkt', 'publisher' => 'Hersteller',
-            'license_model' => 'Lizenzmodell', 'purchased_quantity' => 'Gekaufte Plätze',
-            'status' => 'Status', 'supplier' => 'Lieferant', 'purchase_date' => 'Kaufdatum',
-            'purchase_price' => 'Kaufpreis', 'contract_reference' => 'Vertragsreferenz',
-            'valid_from' => 'Gültig ab', 'expires_on' => 'Ablaufdatum', 'renewal_cycle' => 'Verlängerung',
-        ];
-        if (fwrite($stream, "\xEF\xBB\xBF") !== 3
-            || fputcsv($stream, array_values($columns), ';', '"', '') === false) {
-            throw new RuntimeException('CSV-Ausgabe konnte nicht geschrieben werden.');
-        }
-        foreach ($pools as $pool) {
-            $values = [];
-            foreach (array_keys($columns) as $column) {
-                if (!array_key_exists($column, $pool)) {
-                    throw new RuntimeException('Bestandsmetadaten für den CSV-Export sind unvollständig.');
-                }
-                $value = (string) ($pool[$column] ?? '');
-                if (preg_match('/\A(?:[\t\r\n]|[\x00-\x20]*[=+\-@])/', $value) === 1) {
-                    $value = "'" . $value;
-                }
-                $values[] = $value;
-            }
-            if (fputcsv($stream, $values, ';', '"', '') === false) {
-                throw new RuntimeException('CSV-Ausgabe konnte nicht geschrieben werden.');
-            }
-        }
-        if (!rewind($stream) || ($csv = stream_get_contents($stream)) === false) {
-            throw new RuntimeException('CSV-Ausgabe konnte nicht gelesen werden.');
-        }
-        return $csv;
-    } finally {
-        fclose($stream);
-    }
+    return exportCsv($pools, [
+        'import_id' => 'Import-ID', 'product_name' => 'Produkt', 'publisher' => 'Hersteller',
+        'license_model' => 'Lizenzmodell', 'purchased_quantity' => 'Gekaufte Plätze',
+        'status' => 'Status', 'supplier' => 'Lieferant', 'purchase_date' => 'Kaufdatum',
+        'purchase_price' => 'Kaufpreis', 'contract_reference' => 'Vertragsreferenz',
+        'valid_from' => 'Gültig ab', 'expires_on' => 'Ablaufdatum', 'renewal_cycle' => 'Verlängerung',
+    ]);
 }
 
 function licenseModelLabels(): array

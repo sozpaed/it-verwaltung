@@ -13,13 +13,37 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
   Seriennummern, Produktnamen und Modelle. Bei gelöschten Geräten zeigt die
   Suche vorhandene minimierte Historieneinträge mit Nummer und Löschzeitpunkt.
   Dafür müssen die Tabellen der Nummernhistorie eingerichtet sein.
+- Nach Einrichtung der geplanten Gerätefelder und Raumverwaltung lässt sich
+  die Suche mit Filtern für Bereich oder Raum, Geräteart, Charge, tatsächlichen
+  Standort und Status kombinieren. Der Standortfilter berücksichtigt auch
+  vorhandene Standort-Freitexte. Die übrigen Filter berücksichtigen nur
+  zugeordnete Stammdaten; ältere Geräte ohne Zuordnung erscheinen dabei nicht.
+  Gelöschte Geräte erscheinen bei gesetzten
+  Filtern nicht, da ihre früheren Merkmale nicht mehr gespeichert sind.
+  Der Filter „zur Löschung vorgemerkt“ bleibt bis zur Umsetzung der
+  Löschvormerkung offen.
+- Die gefilterte Geräteübersicht kann mit Inventar-Leserecht und abgeschlossener
+  2FA als semikolongetrennte UTF-8-CSV exportiert werden. Der Export enthält
+  die angezeigten Gerätefelder einschließlich Bemerkungen, aber keine
+  Lizenzschlüssel, Ausgabedaten oder Historie gelöschter Geräte. Freitextfelder
+  dürfen keine Zugangsdaten oder Lizenzschlüssel enthalten. Tabellenformeln
+  werden geschützt; jeder erfolgreiche Export wird protokolliert. Eine
+  Zubehör-Auswahl ist mangels Zubehörzuordnungen noch nicht verfügbar.
 - Geräte mit Inventarnummer und den Feldern zusätzliche Bezeichnung, Produktname,
   Kategorie, Seriennummer, Modell, Hersteller, Standort, Kaufdatum, Kaufpreis,
   Grafikkarte, Prozessor, Speicher, RAM, OS und Bemerkung anlegen und bearbeiten.
+  Nach Einrichtung der Migration für Kaufangaben sind Händler und Garantieende
+  zusätzlich optional erfassbar und erscheinen auch in Übersicht und CSV-Export.
   Der bisherige Zustand bleibt zusätzlich erhalten. Bei manueller Vergabe ist
   nur die Inventarnummer Pflicht; Speicher und RAM sind getrennte Freitextfelder. Der Kaufpreis wird
   inklusive Mehrwertsteuer ohne Währungsangabe mit bis zu zwei Nachkommastellen gespeichert. Der Standort
   ist der hinterlegte feste Standort. Ein Excel-Import ist noch nicht implementiert.
+- Für bestehende Datenbanken ergänzt
+  `php bin\migrate-inventory-purchase-fields.php --wartungsmodus-bestaetigt`
+  Händler und Garantieende. Vorher ist ein aktuelles Backup erforderlich und
+  alle Datenbankschreiber müssen gestoppt sein. Bestehende Geräte erhalten
+  zunächst einen leeren Händler und kein Garantieende. Nach einem Fehler das
+  Schema prüfen; die Migration ist nicht wiederholbar.
 - Bereich, Typ, Gruppe und Kategorie werden in den Inventareinstellungen
   verwaltet und beim Gerät ausgewählt. Jede Kategorie ist einem Typ zugeordnet;
   dessen Auswahl wird anhand der Kategorie angezeigt. Die Gruppe dient der
