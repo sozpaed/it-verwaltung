@@ -20,8 +20,20 @@ oder den Einsatz mit echten personenbezogenen Daten freigegeben.
   zugeordnete Stammdaten; ältere Geräte ohne Zuordnung erscheinen dabei nicht.
   Gelöschte Geräte erscheinen bei gesetzten
   Filtern nicht, da ihre früheren Merkmale nicht mehr gespeichert sind.
-  Der Filter „zur Löschung vorgemerkt“ bleibt bis zur Umsetzung der
-  Löschvormerkung offen.
+- Nach Einrichtung der Löschvormerkung lassen sich Geräte mit Inventar-Lese-
+  und Änderungsrecht markieren und die Markierung wieder entfernen. Gerät,
+  Tickets und Lizenzzuordnungen bleiben dabei unverändert; die Änderung wird
+  protokolliert. Die Übersicht und der CSV-Export zeigen die Vormerkung und
+  die Übersicht kann danach filtern. Ticketzahlen erscheinen nur mit
+  Ticketbearbeitungsrecht; Lizenzzuordnungen sind mit Inventar-Leserecht sichtbar.
+  Endgültiges Löschen und Verschieben nach WAR oder REB sind nicht umgesetzt.
+  Zubehörzuordnungen und der dafür vorgesehene Austausch bleiben offen.
+- Für bestehende Datenbanken ergänzt
+  `php bin\migrate-inventory-deletion-mark.php --wartungsmodus-bestaetigt`
+  die Löschvormerkung. Vorher ist ein aktuelles Backup erforderlich und alle
+  Datenbankschreiber müssen gestoppt sein. Bestehende Geräte bleiben zunächst
+  unmarkiert. Nach einem Fehler das Schema prüfen; die Migration ist nicht
+  wiederholbar.
 - Die gefilterte Geräteübersicht kann mit Inventar-Leserecht und abgeschlossener
   2FA als semikolongetrennte UTF-8-CSV exportiert werden. Der Export enthält
   die angezeigten Gerätefelder einschließlich Bemerkungen, aber keine

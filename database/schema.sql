@@ -326,6 +326,7 @@ CREATE TABLE devices (
     purchase_price DECIMAL(12,2) NULL,
     dealer VARCHAR(150) NOT NULL DEFAULT '',
     warranty_ends_on DATE NULL,
+    deletion_marked TINYINT UNSIGNED NOT NULL DEFAULT 0,
     graphics_card VARCHAR(150) NOT NULL DEFAULT '',
     processor VARCHAR(150) NOT NULL DEFAULT '',
     storage_capacity VARCHAR(150) NOT NULL DEFAULT '',
@@ -347,7 +348,8 @@ CREATE TABLE devices (
     ),
     CONSTRAINT ck_devices_inventory_batch CHECK (
         inventory_batch IS NULL OR inventory_batch REGEXP '^(0[1-9]|[1-9][0-9])$'
-    )
+    ),
+    CONSTRAINT ck_devices_deletion_marked CHECK (deletion_marked IN (0, 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE document_device_links (

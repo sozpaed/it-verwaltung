@@ -46,13 +46,55 @@ function inventoryFilterValues(array $input): array
     if ($batch !== '' && !preg_match('/\A(?:0[1-9]|[1-9][0-9])\z/', $batch)) {
         throw new InvalidArgumentException('Ungültige Charge.');
     }
+    $deletionMark = field($input, 'loeschvormerkung', 4, false);
+    if (!in_array($deletionMark, ['', 'ja', 'nein'], true)) {
+        throw new InvalidArgumentException('Ungültiger Filter für die Löschvormerkung.');
+    }
     return [
         'area_room' => $areaRoom,
         'type_id' => settingId($input['geraeteart'] ?? null),
         'batch' => $batch,
         'location' => field($input, 'standort', 150, false),
         'status_id' => settingId($input['status'] ?? null),
+        'deletion_mark' => $deletionMark,
     ];
+}
+
+function inventoryDeletionMarkingAvailable(PDO $database): bool
+{
+    $count = (int) $database->query(
+        "SELECT COUNT(*) FROM information_schema.columns
+         WHERE table_schema = DATABASE() AND table_name = 'devices' AND column_name = 'deletion_marked'"
+    )->fetchColumn();
+    return $count === 1;
+}
+
+function setDeviceDeletionMark(PDO $database, int $actorId, int $deviceId, bool $expected, bool $marked): void
+{
+    if (!inventoryDeletionMarkingAvailable($database)) {
+        throw new RuntimeException('Die Löschvormerkung ist noch nicht eingerichtet.');
+    }
+    auditTransaction($database, function () use ($database, $deviceId, $expected, $marked): bool {
+        $query = $database->prepare('SELECT deletion_marked FROM devices WHERE id = ? FOR UPDATE');
+        $query->execute([$deviceId]);
+        $current = $query->fetchColumn();
+        if ($current === false) {
+            throw new InvalidArgumentException('Das Gerät existiert nicht.');
+        }
+        if ((bool) $current !== $expected) {
+            throw new InvalidArgumentException('Die Löschvormerkung wurde zwischenzeitlich geändert. Bitte die Seite neu laden.');
+        }
+        if ((bool) $current === $marked) {
+            return false;
+        }
+        $database->prepare('UPDATE devices SET deletion_marked = ? WHERE id = ?')->execute([(int) $marked, $deviceId]);
+        return true;
+    }, function (bool $changed) use ($database, $actorId, $deviceId, $marked): void {
+        if ($changed) {
+            auditAppendEvent($database, $actorId, 'device_deletion_mark_changed',
+                ['marked' => $marked], null, 'device', (string) $deviceId);
+        }
+    });
 }
 
 function inventoryPurchaseFieldsAvailable(PDO $database): bool
@@ -68,12 +110,13 @@ function inventoryPurchaseFieldsAvailable(PDO $database): bool
     return $count === 2;
 }
 
-function inventoryOverviewFields(bool $purchaseFieldsAvailable = false): array
+function inventoryOverviewFields(bool $purchaseFieldsAvailable = false, bool $deletionMarkingAvailable = false): array
 {
     return [
         'Inventarnummer' => 'inventory_number', 'Bereich / Raum' => 'area_name',
         'Typ' => 'type_name', 'Gruppe' => 'group_name', 'Kategorie' => 'category',
         'Status' => 'status_name', 'Zusätzliche Bezeichnung' => 'designation',
+        ...($deletionMarkingAvailable ? ['Löschvormerkung' => 'deletion_mark_display'] : []),
         'Produktname' => 'product_name', 'Seriennummer' => 'serial_number', 'Modell' => 'model',
         'Hersteller' => 'manufacturer', 'Standort' => 'location', 'Kaufdatum' => 'purchase_date',
         'Kaufpreis' => 'purchase_price',

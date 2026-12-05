@@ -32,6 +32,7 @@ const AUDIT_EVENT_TYPES = [
     'inventory_exported',
     'device_created',
     'device_updated',
+    'device_deletion_mark_changed',
     'device_handover_created',
     'device_handover_returned',
     'license_product_created',

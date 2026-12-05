@@ -673,7 +673,7 @@ fclose($csvStream);
 httpExpect($status === 200 && str_starts_with($csv, "\xEF\xBB\xBF")
     && str_contains(implode("\n", $csvHeaders), 'Content-Type: text/csv; charset=UTF-8')
     && str_contains(implode("\n", $csvHeaders), 'filename="geraete.csv"')
-    && $csvColumns === array_keys(inventoryOverviewFields(true)) && is_array($csvRow)
+    && $csvColumns === array_keys(inventoryOverviewFields(true, true)) && is_array($csvRow)
     && count($csvRow) === count($csvColumns) && $csvRow[0] === $newNumber && $csvExtraRow === false
     && $csvRow[array_search('Hersteller', $csvColumns, true)] === "' =SUM(1;2)\n\"Test\""
     && $csvRow[array_search('Händler', $csvColumns, true)] === 'Händler <Test>'
@@ -781,6 +781,23 @@ $db->prepare("INSERT INTO devices (inventory_number, category, model, location, 
 $deviceId = (int) $db->lastInsertId();
 $db->prepare("INSERT INTO handovers (device_id, recipient_id, recipient_class, kind, handed_over_on)
     VALUES (?, 'test-private-recipient', 'test-class', 'loan', '2026-01-01')")->execute([$deviceId]);
+$db->exec('ALTER TABLE devices DROP CHECK ck_devices_deletion_marked, DROP COLUMN deletion_marked');
+try {
+    [$status, $legacyMarkPage] = testRequest('/?id=' . $deviceId, $cookie);
+    httpExpect($status === 200 && str_contains($legacyMarkPage, 'Die Löschvormerkung ist noch nicht eingerichtet.')
+        && !str_contains($legacyMarkPage, 'name="deletion_mark"'),
+        'Fehlende Vormerkungsmigration wurde nicht korrekt angezeigt.');
+    [$status] = testRequest('/?id=' . $deviceId, $cookie, [
+        'csrf' => testCsrf($adminPage), 'action' => 'set_device_deletion_mark', 'id' => (string) $deviceId,
+        'previous_mark' => '0', 'deletion_mark' => '1',
+    ]);
+    httpExpect($status === 503, 'Vormerkung ohne Migration wurde erlaubt.');
+    [$status] = testRequest('/?geraete=1&loeschvormerkung=ja', $cookie);
+    httpExpect($status === 400, 'Vormerkungsfilter ohne Migration wurde erlaubt.');
+} finally {
+    $db->exec('ALTER TABLE devices ADD COLUMN deletion_marked TINYINT UNSIGNED NOT NULL DEFAULT 0,
+        ADD CONSTRAINT ck_devices_deletion_marked CHECK (deletion_marked IN (0, 1))');
+}
 $otherCookie = '';
 [$status, $otherPage] = testLogin($otherCookie, $otherName, $otherPassword);
 httpExpect($status === 200 && str_contains($otherPage, 'dringend empfohlen'), 'Freiwilliger 2FA-Hinweis fehlt.');
@@ -1622,6 +1639,81 @@ $db->prepare(
      VALUES (?, ?, 'test-ticket-device', 'Dokument-Ticket-Test', 'device', 'Testbeschreibung')"
 )->execute([$deviceId, $adminId]);
 $documentTicketId = (int) $db->lastInsertId();
+$markEvents = $db->prepare(
+    "SELECT event_type, details FROM audit_events WHERE event_type = 'device_deletion_mark_changed'
+     AND entity_type = 'device' AND entity_id = ? ORDER BY sequence"
+);
+[$status, $markPage] = testRequest('/?id=' . $deviceId, $cookie);
+httpExpect($status === 200 && str_contains($markPage, 'Verknüpfte Tickets: 1.')
+    && str_contains($markPage, 'Aktive Lizenzzuordnungen: 1.')
+    && str_contains($markPage, 'name="deletion_mark"'), 'Hinweise zur Löschvormerkung fehlen.');
+$markInput = [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_device_deletion_mark', 'id' => (string) $deviceId,
+    'previous_mark' => '0', 'deletion_mark' => '1',
+];
+[$status] = testRequest('/?id=' . $deviceId, $otherCookie,
+    array_replace($markInput, ['csrf' => testCsrf($otherLicensePage)]));
+httpExpect($status === 403, 'Löschvormerkung ohne Inventar-Änderungsrecht erlaubt.');
+[$status] = testRequest('/?id=' . $deviceId, $cookie, array_replace($markInput, ['csrf' => 'invalid']));
+httpExpect($status === 400, 'Löschvormerkung ohne CSRF-Schutz erlaubt.');
+[$status] = testRequest('/?id=' . $deviceId, $cookie, array_replace($markInput, ['deletion_mark' => 'invalid']));
+httpExpect($status === 400, 'Ungültige Löschvormerkung wurde akzeptiert.');
+$beforeMarkHash = $db->query('SELECT last_hash FROM audit_log_state WHERE id = 1')->fetchColumn();
+$db->exec("UPDATE audit_log_state SET last_hash = REPEAT('0', 64) WHERE id = 1");
+try {
+    [$status] = testRequest('/?id=' . $deviceId, $cookie, $markInput);
+    $checkMark = $db->prepare('SELECT deletion_marked FROM devices WHERE id = ?');
+    $checkMark->execute([$deviceId]);
+    httpExpect($status === 500 && (int) $checkMark->fetchColumn() === 0,
+        'Löschvormerkung wurde trotz Auditfehler gespeichert.');
+} finally {
+    $db->prepare('UPDATE audit_log_state SET last_hash = ? WHERE id = 1')->execute([$beforeMarkHash]);
+}
+[$status] = testRequest('/?id=' . $deviceId, $cookie, $markInput);
+$checkMark = $db->prepare('SELECT deletion_marked FROM devices WHERE id = ?');
+$checkMark->execute([$deviceId]);
+$ticketState = $db->prepare('SELECT status, device_id FROM tickets WHERE id = ?');
+$ticketState->execute([$documentTicketId]);
+$ticketAfterMark = $ticketState->fetch();
+$licenseState = $db->prepare('SELECT COUNT(*) FROM license_device_assignments WHERE device_id = ? AND removed_at IS NULL');
+$licenseState->execute([$deviceId]);
+$markEvents->execute([(string) $deviceId]);
+$events = $markEvents->fetchAll();
+httpExpect($status === 303 && (int) $checkMark->fetchColumn() === 1
+    && $ticketAfterMark['status'] === 'new' && (int) $ticketAfterMark['device_id'] === $deviceId
+    && (int) $licenseState->fetchColumn() === 1 && count($events) === 1
+    && $events[0]['details'] === '{"marked":true}', 'Vormerkung änderte Verknüpfungen oder wurde nicht protokolliert.');
+[$status] = testRequest('/?id=' . $deviceId, $cookie, $markInput);
+httpExpect($status === 400, 'Veraltetes Vormerkungsformular wurde akzeptiert.');
+[$status, $markedList] = testRequest('/?geraete=1&loeschvormerkung=ja', $cookie);
+httpExpect($status === 200 && str_contains($markedList, 'href="/?id=' . $deviceId . '"')
+    && !str_contains($markedList, 'href="/?id=' . $historyDeviceId . '"'),
+    'Filter zeigt nicht genau vorgemerkte Geräte.');
+[$status, $unmarkedList] = testRequest('/?geraete=1&loeschvormerkung=nein', $cookie);
+httpExpect($status === 200 && !str_contains($unmarkedList, 'href="/?id=' . $deviceId . '"')
+    && str_contains($unmarkedList, 'href="/?id=' . $historyDeviceId . '"'),
+    'Filter zeigt nicht genau unmarkierte Geräte.');
+[$status, $markedCsv] = testRequest('/?geraete=1&loeschvormerkung=ja&inventarexport=1', $cookie);
+httpExpect($status === 200 && str_contains($markedCsv, 'Löschvormerkung') && str_contains($markedCsv, ';Ja;')
+    && !str_contains($markedCsv, $newNumber), 'CSV-Export berücksichtigt die Löschvormerkung nicht.');
+[$status] = testRequest('/?geraete=1&loeschvormerkung%5B%5D=ja', $cookie);
+httpExpect($status === 400, 'Ungültiges Format des Vormerkungsfilters akzeptiert.');
+[$status] = testRequest('/?id=' . $deviceId, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_device_deletion_mark', 'id' => (string) $deviceId,
+    'previous_mark' => '1',
+]);
+$markEvents->execute([(string) $deviceId]);
+$events = $markEvents->fetchAll();
+$checkMark->execute([$deviceId]);
+httpExpect($status === 303 && (int) $checkMark->fetchColumn() === 0 && count($events) === 2
+    && $events[1]['details'] === '{"marked":false}', 'Vormerkung konnte nicht protokolliert aufgehoben werden.');
+[$status] = testRequest('/?id=' . $deviceId, $cookie, [
+    'csrf' => testCsrf($adminPage), 'action' => 'set_device_deletion_mark', 'id' => (string) $deviceId,
+    'previous_mark' => '0',
+]);
+$markEvents->execute([(string) $deviceId]);
+httpExpect($status === 303 && count($markEvents->fetchAll()) === 2,
+    'Unveränderte Vormerkung erzeugte einen weiteren Protokolleintrag.');
 [$status] = testRequest($documentUrl, $otherCookie, [
     'csrf' => testCsrf($otherLicensePage), 'action' => 'link_document_ticket',
     'document_id' => (string) $printDocument['id'], 'ticket_id' => (string) $documentTicketId,
@@ -2209,6 +2301,17 @@ httpExpect($status === 200 && str_starts_with($readOnlyCsv, "\xEF\xBB\xBF")
 httpExpect($status === 200 && str_contains($readOnlyDetail, 'Händler &lt;Test&gt;')
     && str_contains($readOnlyDetail, '2028-02-29') && !str_contains($readOnlyDetail, 'name="Händler"'),
     'Kaufangaben fehlen in der schreibgeschützten Geräteansicht.');
+httpExpect(!str_contains($readOnlyDetail, 'name="deletion_mark"'),
+    'Löschvormerkung wird ohne Änderungsrecht angeboten.');
+[$status, $restrictedTicketDetail] = testRequest('/?id=' . $deviceId, $otherCookie);
+httpExpect($status === 200 && !str_contains($restrictedTicketDetail, 'Verknüpfte Tickets: 1.')
+    && !str_contains($restrictedTicketDetail, 'Dokument-Ticket-Test'),
+    'Löschvormerkung zeigte Ticketdaten ohne Ticketbearbeitungsrecht.');
+[$status] = testRequest('/?id=' . $historyDeviceId, $otherCookie, [
+    'csrf' => testCsrf($otherPage), 'action' => 'set_device_deletion_mark', 'id' => (string) $historyDeviceId,
+    'previous_mark' => '0', 'deletion_mark' => '1',
+]);
+httpExpect($status === 403, 'Leserecht allein erlaubte eine Löschvormerkung.');
 
 [$status, $adminPage] = testRequest('/?konten=1', $cookie);
 [$status] = testRequest('/?konten=1', $cookie, [

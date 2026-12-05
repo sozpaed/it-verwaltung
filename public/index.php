@@ -88,6 +88,7 @@ try {
     $licenseExpiryRemindersAvailable = $licenseCatalogAvailable && licenseExpiryRemindersAvailable($db);
     $inventoryHistoryAvailable = inventoryHistoryAvailable($db);
     $inventoryPurchaseFieldsAvailable = inventoryPurchaseFieldsAvailable($db);
+    $inventoryDeletionMarkingAvailable = inventoryDeletionMarkingAvailable($db);
     $numberingLockAvailable = inventoryNumberingLockAvailable($db);
     $plannedDeviceColumnsAvailable = inventoryPlannedDeviceFieldsAvailable($db);
     $plannedDeviceSettingsAvailable = inventoryAdditionalSettingsAvailable($db);
@@ -351,7 +352,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             http_response_code(503);
             exit('Die Lizenzschlüsseltabelle ist noch nicht eingerichtet.');
         }
-        if (in_array($action, ['save_device', 'complete_inventory_label'], true)) {
+        if (in_array($action, ['save_device', 'complete_inventory_label', 'set_device_deletion_mark'], true)) {
             if (!$inventoryAccessPermissionsAvailable) {
                 http_response_code(503);
                 exit('Inventarberechtigungen sind noch nicht eingerichtet. Bitte zuerst die Migration ausführen.');
@@ -359,6 +360,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$canEditInventory) {
                 http_response_code(403);
                 exit('Für diese Aktion ist das Inventar-Änderungsrecht erforderlich.');
+            }
+            if ($action === 'set_device_deletion_mark' && !$inventoryDeletionMarkingAvailable) {
+                http_response_code(503);
+                exit('Die Löschvormerkung ist noch nicht eingerichtet.');
             }
         }
         if ($action === 'logout') {
@@ -1376,6 +1381,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($id === false) {
             throw new InvalidArgumentException('Ungültige Geräte-ID.');
         }
+        if ($action === 'set_device_deletion_mark') {
+            if ($id === null || !in_array($_POST['previous_mark'] ?? null, ['0', '1'], true)
+                || (isset($_POST['deletion_mark']) && $_POST['deletion_mark'] !== '1')) {
+                throw new InvalidArgumentException('Ungültige Löschvormerkung.');
+            }
+            setDeviceDeletionMark($db, (int) $user['id'], (int) $id, $_POST['previous_mark'] === '1',
+                isset($_POST['deletion_mark']));
+            redirectTo('/?id=' . $id);
+        }
         if ($action === 'save_device') {
             $isNew = $id === null;
             if ($isNew && $plannedDeviceColumnsAvailable && $plannedDeviceSettingsAvailable) {
@@ -1476,6 +1490,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         http_response_code(400);
     } catch (RuntimeException $exception) {
+        if ($action === 'set_device_deletion_mark') {
+            error_log('Löschvormerkung: ' . $exception->getMessage());
+            http_response_code(500);
+            exit('Die Löschvormerkung konnte nicht gespeichert werden. Bitte das Serverprotokoll prüfen.');
+        }
         $licenseAction = in_array($action, ['save_license_expiry_reminder', 'clear_license_expiry_reminder'], true)
             || str_starts_with($action, 'save_license_')
             || str_starts_with($action, 'append_license_')
@@ -1579,7 +1598,8 @@ if ($user !== null && $id) {
 $devices = [];
 $deletedInventoryNumbers = [];
 $inventorySearch = '';
-$inventoryFilters = ['area_room' => '', 'type_id' => null, 'batch' => '', 'location' => '', 'status_id' => null];
+$inventoryFilters = ['area_room' => '', 'type_id' => null, 'batch' => '', 'location' => '', 'status_id' => null,
+    'deletion_mark' => ''];
 $inventoryFilterOptions = ['areas' => [], 'rooms' => [], 'types' => [], 'locations' => [], 'statuses' => []];
 $inventoryHasFilters = false;
 $accounts = [];
@@ -1802,6 +1822,7 @@ $licenseUserAssignmentsByPool = [];
 $licenseConcurrentUsageByPool = [];
 $licenseAssignmentDevices = [];
 $deviceLicenseRows = [];
+$deviceTicketCount = null;
 $licenseImportPreview = null;
 $licenseImportNonce = '';
 $licenseExpiryReminderSettingsByPool = [];
@@ -2140,6 +2161,17 @@ if ($user !== null) {
             http_response_code(503);
             exit('Die Geräte-Lizenzzuordnungen sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
         }
+        if ($device && $inventoryDeletionMarkingAvailable && $canManageTickets) {
+            try {
+                $deviceTickets = $db->prepare('SELECT COUNT(*) FROM tickets WHERE device_id = ?');
+                $deviceTickets->execute([(int) $device['id']]);
+                $deviceTicketCount = (int) $deviceTickets->fetchColumn();
+            } catch (PDOException $exception) {
+                error_log('Geräte-Tickets: ' . $exception->getMessage());
+                http_response_code(503);
+                exit('Die verknüpften Tickets sind nicht verfügbar. Bitte das Serverprotokoll prüfen.');
+            }
+        }
     }
     if ($device && $canReadDocumentation) {
         try {
@@ -2319,9 +2351,14 @@ if ($user !== null) {
             $inventoryFilters = inventoryFilterValues($_GET);
             $inventoryHasFilters = $inventoryFilters['area_room'] !== '' || $inventoryFilters['type_id'] !== null
                 || $inventoryFilters['batch'] !== '' || $inventoryFilters['location'] !== ''
-                || $inventoryFilters['status_id'] !== null;
-            if ($inventoryHasFilters && !$plannedDeviceFieldsAvailable) {
+                || $inventoryFilters['status_id'] !== null || $inventoryFilters['deletion_mark'] !== '';
+            if (($inventoryFilters['area_room'] !== '' || $inventoryFilters['type_id'] !== null
+                || $inventoryFilters['batch'] !== '' || $inventoryFilters['location'] !== ''
+                || $inventoryFilters['status_id'] !== null) && !$plannedDeviceFieldsAvailable) {
                 throw new InvalidArgumentException('Inventarfilter sind noch nicht eingerichtet.');
+            }
+            if ($inventoryFilters['deletion_mark'] !== '' && !$inventoryDeletionMarkingAvailable) {
+                throw new InvalidArgumentException('Die Löschvormerkung ist noch nicht eingerichtet.');
             }
             if ($plannedDeviceFieldsAvailable) {
                 $inventoryFilterOptions['areas'] = inventorySettings($db, 'area');
@@ -2413,6 +2450,10 @@ if ($user !== null) {
             $conditions[] = 'd.inventory_status_id = ?';
             $parameters[] = $inventoryFilters['status_id'];
         }
+        if ($inventoryFilters['deletion_mark'] !== '') {
+            $conditions[] = 'd.deletion_marked = ?';
+            $parameters[] = $inventoryFilters['deletion_mark'] === 'ja' ? 1 : 0;
+        }
         $where = $conditions === [] ? '' : ' WHERE ' . implode(' AND ', $conditions);
         $plannedJoins = $plannedDeviceFieldsAvailable
             ? 'COALESCE(area.name, room.name) AS area_name, status.name AS status_name,
@@ -2425,8 +2466,10 @@ if ($user !== null) {
                LEFT JOIN inventory_settings actual_location ON actual_location.id = d.inventory_location_id'
             : 'area.name AS area_name, \'\' AS status_name, d.location, d.device_condition
                FROM devices d';
+        $deletionMarkSelect = $inventoryDeletionMarkingAvailable
+            ? "CASE WHEN d.deletion_marked = 1 THEN 'Ja' ELSE 'Nein' END AS deletion_mark_display, " : '';
         $query = $db->prepare(
-            'SELECT d.*, device_type.name AS type_name, device_group.name AS group_name, ' . $plannedJoins . '
+            'SELECT d.*, ' . $deletionMarkSelect . 'device_type.name AS type_name, device_group.name AS group_name, ' . $plannedJoins . '
              LEFT JOIN inventory_settings area ON area.id = d.inventory_area_id
              LEFT JOIN inventory_settings device_group ON device_group.id = d.inventory_group_id
              LEFT JOIN inventory_settings category ON category.id = d.inventory_category_id
@@ -2437,7 +2480,9 @@ if ($user !== null) {
         $devices = $query->fetchAll();
         if (isset($_GET['inventarexport'])) {
             try {
-                $csv = exportCsv($devices, array_flip(inventoryOverviewFields($inventoryPurchaseFieldsAvailable)));
+                $csv = exportCsv($devices, array_flip(inventoryOverviewFields(
+                    $inventoryPurchaseFieldsAvailable, $inventoryDeletionMarkingAvailable
+                )));
                 auditAppendEvent($db, (int) $user['id'], 'inventory_exported');
             } catch (PDOException|RuntimeException $exception) {
                 error_log('Inventarexport: ' . $exception->getMessage());
@@ -3983,6 +4028,29 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?php endif ?>
 <button>Speichern</button></form>
 <?php endif ?>
+<?php if ($device): ?>
+<section><h3>Löschvormerkung</h3>
+<?php if (!$inventoryDeletionMarkingAvailable): ?>
+<p>Die Löschvormerkung ist noch nicht eingerichtet. Die Migration muss zuerst im Wartungsmodus ausgeführt werden.</p>
+<?php else: ?>
+<p><?= (bool) $device['deletion_marked'] ? 'Dieses Gerät ist zur Löschung vorgemerkt.' : 'Dieses Gerät ist nicht zur Löschung vorgemerkt.' ?></p>
+<p>Die Vormerkung löscht oder verschiebt nichts. Das Gerät bleibt aktiv; Tickets und Lizenzzuordnungen bleiben unverändert.</p>
+<?php if ($deviceTicketCount !== null): ?>
+<p>Verknüpfte Tickets: <?= $deviceTicketCount ?>. <a href="/?tickets=1&amp;ticket_device=<?= (int) $device['id'] ?>">Tickets anzeigen</a></p>
+<?php else: ?><p>Verknüpfte Tickets können nur mit Ticketbearbeitungsrecht eingesehen werden oder sind noch nicht eingerichtet.</p><?php endif ?>
+<?php if ($licenseCatalogAvailable && $licenseDeviceAssignmentsAvailable): ?>
+<p>Aktive Lizenzzuordnungen: <?= count($deviceLicenseRows) ?>. Einzelheiten stehen unten.</p>
+<?php else: ?><p>Lizenzzuordnungen sind noch nicht eingerichtet und können hier nicht geprüft werden.</p><?php endif ?>
+<?php if ($canEditInventory): ?>
+<form method="post" action="/?id=<?= (int) $device['id'] ?>">
+<input type="hidden" name="csrf" value="<?= $csrf ?>"><input type="hidden" name="action" value="set_device_deletion_mark">
+<input type="hidden" name="id" value="<?= (int) $device['id'] ?>">
+<input type="hidden" name="previous_mark" value="<?= (bool) $device['deletion_marked'] ? '1' : '0' ?>">
+<label><input type="checkbox" name="deletion_mark" value="1" <?= (bool) $device['deletion_marked'] ? 'checked' : '' ?>> Zur späteren Löschung vormerken</label>
+<button>Vormerkung speichern</button></form>
+<?php endif ?>
+<?php endif ?></section>
+<?php endif ?>
 <?php if ($device && $licenseCatalogAvailable && $licenseDeviceAssignmentsAvailable): ?>
 <h3>Zugeordnete Lizenzbestände</h3>
 <?php if ($deviceLicenseRows === []): ?><p>Keine Lizenzbestände zugeordnet.</p><?php else: ?>
@@ -4009,7 +4077,7 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?php endif ?></section>
 <?php endif ?>
 <?php if ($showInventory): ?>
-<?php $overviewFields = array_slice(inventoryOverviewFields($inventoryPurchaseFieldsAvailable), 1, null, true); ?>
+<?php $overviewFields = array_slice(inventoryOverviewFields($inventoryPurchaseFieldsAvailable, $inventoryDeletionMarkingAvailable), 1, null, true); ?>
 <h2>Geräteübersicht</h2>
 <form method="get" action="/">
 <input type="hidden" name="geraete" value="1">
@@ -4036,6 +4104,13 @@ foreach ($deviceFields as $label => [$key, $maximum, $type]):
 <?php foreach ($inventoryFilterOptions['statuses'] as $status): ?>
 <option value="<?= (int) $status['id'] ?>" <?= $inventoryFilters['status_id'] === (int) $status['id'] ? 'selected' : '' ?>><?= h($status['name']) ?></option>
 <?php endforeach ?></select></label>
+<?php endif ?>
+<?php if ($inventoryDeletionMarkingAvailable): ?>
+<label>Löschvormerkung <select name="loeschvormerkung">
+<option value="">Alle Geräte</option>
+<option value="ja" <?= $inventoryFilters['deletion_mark'] === 'ja' ? 'selected' : '' ?>>Vorgemerkt</option>
+<option value="nein" <?= $inventoryFilters['deletion_mark'] === 'nein' ? 'selected' : '' ?>>Nicht vorgemerkt</option>
+</select></label>
 <?php endif ?>
 <button>Suchen und filtern</button>
 <?php if ($twoFactorComplete): ?><button name="inventarexport" value="1">Gefilterte Geräte als CSV exportieren</button><?php endif ?>
